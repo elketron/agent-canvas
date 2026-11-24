@@ -1346,10 +1346,16 @@ function toast(text, action) {
 
 // ---- live updates --------------------------------------------------------------
 let serverBootId = null;
-function connectEvents() {
+// The open stream, or null while the page is hidden. A browser keeps only six connections to
+// one server; a stream held by every canvas left open in a background tab used them up, and then
+// the shown canvas could not fetch what its events announced.
+let events = null;
+function connectEvents({ catchUp = false } = {}) {
   const es = new EventSource("api/events");
+  events = es;
   const status = $("#status");
-  let wasDown = false;
+  // After a gap (offline, or hidden), the canvas is loaded again once the stream is back.
+  let wasDown = catchUp;
   es.onopen = () => {
     status.className = "status on";
     status.textContent = "● live";
@@ -2195,7 +2201,16 @@ addEventListener("keydown", (e) => {
 const params = new URLSearchParams(location.search);
 const hashNode = new URLSearchParams(location.hash.slice(1)).get("node");
 await loadCanvas(params.get("canvas") || "main", { focus: hashNode || undefined });
-connectEvents();
+if (!document.hidden) connectEvents();
+// Hidden (a background tab): no stream. Shown again: a new one, and what changed meanwhile.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    events?.close();
+    events = null;
+  } else if (!events) {
+    connectEvents({ catchUp: true });
+  }
+});
 migrateLocalLinks();
 libsReady.then(() => {
   if (!state.canvas) return;
