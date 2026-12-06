@@ -7,6 +7,10 @@
  *   canvas.state.get()     current persistent state (also .current() for sync)
  *   canvas.state.set(v)    replace state
  *   canvas.state.update(p) shallow-merge an object, or fn(current)
+ *   canvas.shared.get(key) / .all()   state shared by every board on this canvas (sync read)
+ *   canvas.shared.set(key, v) / .set({k: v, …})   write keys (null removes one); other boards see it live
+ *   canvas.shared.update(key, fn) / .delete(key)
+ *   canvas.shared.on(key | "*", fn(value, {key, origin}))   react to changes; returns an unsubscribe
  *   canvas.emit(type, data)  send a user action to the server (the agent can read it)
  *   canvas.on/off(event, fn) "state" | "ready" | "error"
  *   canvas.notify(text)    toast in the canvas UI
@@ -42,6 +46,125 @@
   };
 
   let state = host.state !== undefined ? host.state : null;
+
+  // ---- shared state -----------------------------------------------------------
+  // Every write to a canvas's shared store gets a revision from the server. A key's value is replaced
+  // only by a newer revision than the one it holds, so updates that arrive late or out of order (the
+  // write's own answer and the broadcast of it travel separately) never roll a key back. While this
+  // board has its own write of a key in flight, news about that key waits until the write is answered.
+  const shared = new Map(Object.entries(host.shared?.values || {}));
+  let sharedBase = Number(host.shared?.rev) || 0; // every key is known as of this revision
+  const keyRev = new Map(); // key -> revision of the value it holds, when newer than sharedBase
+  const inFlight = new Map(); // key -> number of this board's writes not answered yet
+  const heldBack = new Map(); // key -> newest { rev, value, deleted } that arrived during a write
+  const sharedListeners = new Map(); // key or "*" -> Set<fn>
+  const revOf = (key) => keyRev.get(key) ?? sharedBase;
+  const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const copy = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+
+  function fireShared(key, value, origin) {
+    for (const k of [key, "*"]) {
+      for (const fn of sharedListeners.get(k) || []) {
+        try { fn(copy(value), { key, origin }); } catch (e) { console.error(`[canvas] shared listener for "${key}" failed:`, e); }
+      }
+    }
+  }
+
+  /** Put a value (or a removal) into the local copy and tell listeners when it changed. */
+  function putShared(key, value, deleted, origin) {
+    const before = shared.get(key);
+    if (deleted) shared.delete(key);
+    else shared.set(key, copy(value));
+    const after = shared.get(key);
+    if (!sameJson(before, after)) fireShared(key, after, origin);
+  }
+
+  /** News from elsewhere about one key, at revision `rev`. */
+  function receiveShared(key, value, deleted, rev) {
+    if (inFlight.get(key)) {
+      const held = heldBack.get(key);
+      if (!held || rev > held.rev) heldBack.set(key, { rev, value, deleted });
+      return;
+    }
+    if (rev <= revOf(key)) return;
+    keyRev.set(key, rev);
+    putShared(key, value, deleted, "remote");
+  }
+
+  function receiveChange(change) {
+    const rev = Number(change?.rev) || 0;
+    for (const [k, v] of Object.entries(change?.values || {})) receiveShared(k, v, false, rev);
+    for (const k of change?.deleted || []) receiveShared(k, undefined, true, rev);
+  }
+
+  /** A full copy of the store at revision `rev`: keys missing from it were removed by then. */
+  function receiveSnapshot(snap) {
+    const rev = Number(snap?.rev) || 0;
+    if (rev <= sharedBase) return;
+    const values = snap?.values || {};
+    for (const k of new Set([...shared.keys(), ...Object.keys(values)])) {
+      receiveShared(k, values[k], !Object.prototype.hasOwnProperty.call(values, k), rev);
+    }
+    sharedBase = rev;
+    for (const [k, r] of keyRev) if (r <= rev) keyRev.delete(k);
+  }
+
+  async function writeShared(values, replace = false) {
+    const keys = new Set(Object.keys(values));
+    if (replace) for (const k of shared.keys()) keys.add(k);
+    for (const k of keys) {
+      inFlight.set(k, (inFlight.get(k) || 0) + 1);
+      const v = values[k];
+      putShared(k, v, v === null || v === undefined, "local");
+    }
+    let result, failure;
+    try {
+      result = await call("shared.set", { values, replace });
+    } catch (e) {
+      failure = e;
+    }
+    for (const k of keys) {
+      const n = (inFlight.get(k) || 1) - 1;
+      if (n) inFlight.set(k, n);
+      else inFlight.delete(k);
+    }
+    if (failure) {
+      // The write was refused (too big, bad key…): take the keys back to what the server holds.
+      for (const k of keys) heldBack.delete(k);
+      try {
+        const snap = await call("shared.get");
+        const vals = snap?.values || {};
+        const rev = Number(snap?.rev) || 0;
+        for (const k of keys) {
+          if (inFlight.get(k)) continue;
+          keyRev.set(k, Math.max(rev, revOf(k)));
+          putShared(k, vals[k], !Object.prototype.hasOwnProperty.call(vals, k), "remote");
+        }
+      } catch {}
+      dispatch("error", failure);
+      throw failure;
+    }
+    const rev = Number(result?.rev) || 0;
+    const changed = result?.values || {};
+    const removed = new Set(result?.deleted || []);
+    for (const k of keys) {
+      if (inFlight.get(k)) continue; // a later write of this key will settle it
+      // What the server answered for this key, and anything newer that arrived meanwhile.
+      let best = Object.prototype.hasOwnProperty.call(changed, k)
+        ? { rev, value: changed[k], deleted: false }
+        : removed.has(k)
+          ? { rev, value: undefined, deleted: true }
+          : { rev, value: shared.get(k), deleted: !shared.has(k) }; // unchanged by the write
+      const held = heldBack.get(k);
+      heldBack.delete(k);
+      if (held && held.rev > best.rev) best = held;
+      if (best.rev >= revOf(k)) {
+        keyRev.set(k, best.rev);
+        putShared(k, best.value, best.deleted, best === held ? "remote" : "local");
+      }
+    }
+    return Object.fromEntries(shared);
+  }
   let stateJson = JSON.stringify(state);
   let autosizeStarted = false;
   let autosizeTimer;
@@ -85,6 +208,19 @@
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || r.statusText);
       return j.state ?? null;
+    }
+    if (method === "shared.get" || method === "shared.set") {
+      const url = `${root}/api/canvases/${encodeURIComponent(node.canvasId)}/shared`;
+      const r = method === "shared.get"
+        ? await fetch(url)
+        : await fetch(url, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ values: params.values, replace: Boolean(params.replace) }),
+        });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.statusText);
+      return j;
     }
     if (method === "emit") {
       const r = await fetch(`${base}/events`, {
@@ -134,6 +270,10 @@
         else p.reject(new Error(msg.error || "canvas host error"));
       } else if (msg.kind === "state:sync") {
         setLocalState(msg.state);
+      } else if (msg.kind === "shared:change") {
+        receiveChange(msg);
+      } else if (msg.kind === "shared:sync") {
+        receiveSnapshot(msg);
       }
     });
   }
@@ -168,6 +308,39 @@
         const current = state && typeof state === "object" ? state : {};
         const next = typeof patch === "function" ? await patch(current) : { ...current, ...patch };
         return canvas.state.set(next ?? current);
+      },
+    },
+    shared: {
+      get: (key) => copy(shared.get(String(key))),
+      all: () => copy(Object.fromEntries(shared)),
+      has: (key) => shared.has(String(key)),
+      keys: () => [...shared.keys()],
+      /** set(key, value) or set({ key: value, … }); a value of null removes its key. */
+      set(keyOrValues, value) {
+        const values = typeof keyOrValues === "object" && keyOrValues !== null
+          ? { ...keyOrValues }
+          : { [String(keyOrValues)]: value === undefined ? null : value };
+        return writeShared(values);
+      },
+      async update(key, fn) {
+        const k = String(key);
+        return writeShared({ [k]: (await fn(copy(shared.get(k)))) ?? null });
+      },
+      delete(key) {
+        return writeShared({ [String(key)]: null });
+      },
+      /** Replace the whole store: keys not in `values` are removed. */
+      replace(values) {
+        return writeShared({ ...(values || {}) }, true);
+      },
+      on(key, fn) {
+        const k = String(key);
+        if (!sharedListeners.has(k)) sharedListeners.set(k, new Set());
+        sharedListeners.get(k).add(fn);
+        return () => canvas.shared.off(k, fn);
+      },
+      off(key, fn) {
+        sharedListeners.get(String(key))?.delete(fn);
       },
     },
     emit(type, payload) {
@@ -224,6 +397,8 @@
     if (standalone) {
       try { setLocalState(await call("state.get")); } catch {}
     }
+    // Shared keys may have changed between this page being served and the runtime starting.
+    try { receiveSnapshot(await call("shared.get")); } catch {}
     dispatch("ready", { node, state });
     return state;
   })();

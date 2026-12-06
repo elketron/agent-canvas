@@ -13,7 +13,7 @@
 <body>
   <div id="viewport">
     <div id="dockLayer" hidden></div>
-    <div id="world"><svg id="edges"></svg></div>
+    <div id="world"><svg id="edges"></svg><svg id="uml"></svg><svg id="annots"></svg><div id="pins"></div></div>
   </div>
   <div id="dockDrop" hidden>
     <div id="dockPreview"></div>
@@ -21,17 +21,23 @@
   </div>
 
   <div id="toolbar">
-    <div class="group">
+    <div class="group" id="canvasGroup">
       <span class="brand">◆ Agent Canvas</span>
       <select id="canvasSel" title="Switch canvas"></select>
+      <button id="sessionChip" class="session-chip" hidden title="Session workspace — click to switch"></button>
+      <button id="quickSwitch" title="Jump to a board or canvas (⌘K / Ctrl+K)">⌘K</button>
       <button id="newCanvas" title="New canvas">＋</button>
       <button id="linkCanvas" title="Related canvases" aria-label="Related canvases">⧉</button>
+      <button id="exportCanvas" title="Download this canvas, and the canvases connected to it, as an .acanvas bundle">⤓</button>
+      <button id="importCanvas" title="Open an .acanvas bundle (you can also drop one on the page)">⤒</button>
+      <input id="importFile" type="file" accept=".acanvas" hidden />
       <button id="delCanvas" title="Delete this canvas">🗑</button>
     </div>
     <div class="group mode-switch" role="group" aria-label="Canvas mode">
-      <button data-mode="board" title="Board mode — infinite canvas for UI mockups, notes, full frames">Board</button>
-      <button data-mode="diagram" title="Diagram mode — interactive connected nodes, spotlight & inspector">Diagram</button>
-      <button data-mode="ui" title="UI mode — non-infinite workspace with dockable boards & live apps">UI</button>
+      <button data-mode="board" aria-label="Board" title="Board mode — infinite canvas for UI mockups, notes, full frames"><span class="mi" aria-hidden="true">▦</span><span class="ml">Board</span></button>
+      <button data-mode="diagram" aria-label="Diagram" title="Diagram mode — interactive connected nodes, spotlight & inspector"><span class="mi" aria-hidden="true">◈</span><span class="ml">Diagram</span></button>
+      <button data-mode="ui" aria-label="UI" title="UI mode — non-infinite workspace with dockable boards & live apps"><span class="mi" aria-hidden="true">⊞</span><span class="ml">UI</span></button>
+      <button data-mode="uml" aria-label="UML" title="UML mode — class diagrams, state machines and sequences that can generate code"><span class="mi" aria-hidden="true">◫</span><span class="ml">UML</span></button>
     </div>
     <div class="group" id="addGroup">
       <button data-add="card" class="only-canvas" title="Add diagram card node">Card</button>
@@ -41,6 +47,11 @@
       <button data-add="html" class="only-canvas">HTML</button>
       <button data-add="diagram">Mermaid</button>
       <button id="linkMode" class="only-canvas" title="Click two nodes to connect them (L)">Link</button>
+      <button id="annotate" class="only-canvas" title="Annotate: pin comments and draw on the canvas, then send them to your agent (A)">Annotate</button>
+    </div>
+    <div class="group" id="historyTools">
+      <button id="undoBtn" title="Undo your last move, resize or delete (⌘Z / Ctrl+Z)" disabled>↶</button>
+      <button id="redoBtn" title="Redo (⇧⌘Z / Ctrl+Y)" disabled>↷</button>
     </div>
     <div class="group only-ui" id="dockTools">
       <button id="dockReset" title="Auto-tile all docked boards into a clean grid">⊞ Auto-tile</button>
@@ -53,7 +64,10 @@
       <button id="zoomIn" title="Zoom in">＋</button>
       <button id="fit" title="Fit all (F)">Fit</button>
     </div>
-    <div class="group"><span id="status" class="status off">● offline</span></div>
+    <div class="group" id="statusGroup">
+      <span id="status" class="status off" title="offline">●<span class="status-word"> offline</span></span>
+      <button id="toolbarMore" title="More tools" aria-label="More tools" aria-expanded="false">⋯</button>
+    </div>
   </div>
 
   <div id="breadcrumbs" hidden></div>
@@ -69,8 +83,34 @@
     </div>
   </div>
 
-  <aside id="inspector" hidden>
-    <div class="ins-head">
+  <div id="umlbar" hidden>
+    <div id="umlViews" class="flow-pills"></div>
+    <div class="flow-sep"></div>
+    <button id="umlCode" class="primary" title="Generate TypeScript or Python from this model">Code</button>
+  </div>
+
+  <div id="annotbar" hidden>
+    <div class="group" role="group" aria-label="Annotation tools">
+      <button data-ann-tool="pin" title="Comment pin (P)">Pin</button>
+      <button data-ann-tool="stroke" title="Pen (B)">Pen</button>
+      <button data-ann-tool="arrow" title="Arrow (R)">Arrow</button>
+      <button data-ann-tool="rect" title="Box (X)">Box</button>
+      <button data-ann-tool="text" title="Text label (T)">Text</button>
+    </div>
+    <div class="group" id="annColors" role="group" aria-label="Annotation colour">
+      <button data-ann-color="#e05a5a" title="Red" aria-label="Red"></button>
+      <button data-ann-color="#d4a843" title="Amber" aria-label="Amber"></button>
+      <button data-ann-color="#7ab4e8" title="Blue" aria-label="Blue"></button>
+      <button data-ann-color="#4caf82" title="Green" aria-label="Green"></button>
+    </div>
+    <div class="group">
+      <button id="annClear" title="Remove every mark you have not sent yet">Clear</button>
+      <button id="annSend" class="primary" title="Send your marks to the agent">Send to agent <span id="annCount"></span></button>
+    </div>
+    <button id="annDone" title="Leave annotate mode (Esc)">Done</button>
+  </div>
+
+  <aside id="inspector" hidden>    <div class="ins-head">
       <div class="ins-top">
         <span id="insBadge" class="badge"></span>
         <span id="insMeta" class="ins-meta"></span>
@@ -96,7 +136,16 @@
     <p>Or double-click anywhere to add a note.</p>
   </div>
 
-  <div id="hint">Drag background to pan · Ctrl/⌘ + scroll to zoom · Double-click to add a note · F to fit</div>
+  <div id="hint">Click a board to focus it · click another to hop · drag to pan · Ctrl/⌘ + scroll to zoom</div>
+
+  <div id="focusbar" hidden>
+    <button id="focusPrev" title="Previous board (Shift+Tab)">‹</button>
+    <span class="focus-name" id="focusTitle"></span>
+    <span class="focus-count" id="focusCount"></span>
+    <button id="focusNext" title="Next board (Tab)">›</button>
+    <span class="flow-sep"></span>
+    <button id="focusExit" title="Back to the overview (Esc)">Overview</button>
+  </div>
 
   <div id="navdock" hidden>
     <div class="group" id="historyGroup" hidden>
@@ -115,6 +164,13 @@
       <span class="related-label">DOCKED</span>
       <div id="dockShelfPills" class="dock-shelf-pills"></div>
     </div>
+  </div>
+
+  <div id="minimap" hidden>
+    <div class="mm-head" id="minimapToggle" title="Minimap — click a board to focus it, drag to move the view">
+      <span>MAP</span><span class="mm-toggle">▾</span>
+    </div>
+    <svg id="minimapSvg" xmlns="http://www.w3.org/2000/svg"></svg>
   </div>
 
   <div id="toasts"></div>
@@ -153,6 +209,68 @@
       <span id="rdCount"></span>
       <span class="spacer"></span>
       <button id="rdDone" class="primary">Done</button>
+    </div>
+  </dialog>
+
+  <dialog id="annotDlg" aria-label="Annotation">
+    <div class="ed-head">
+      <span id="adKind" class="badge">COMMENT</span>
+      <span id="adWhere" class="ad-where"></span>
+      <span class="spacer"></span>
+      <button id="adDelete" title="Delete this mark">🗑</button>
+    </div>
+    <textarea id="adText" spellcheck="false" placeholder="What should your agent do here?"></textarea>
+    <div id="adReply" class="ad-reply" hidden></div>
+    <div class="ed-foot">
+      <span id="adMeta"></span>
+      <span class="spacer"></span>
+      <button id="adResolve" title="Mark as done — hides it on the canvas">Done</button>
+      <button id="adCancel">Cancel</button>
+      <button id="adSave" class="primary">Save</button>
+    </div>
+  </dialog>
+
+  <dialog id="sendDlg" aria-label="Send annotations to the agent">
+    <div class="ed-head">
+      <span class="badge">SEND</span>
+      <span id="sdSummary" class="ad-where"></span>
+    </div>
+    <textarea id="sdMessage" spellcheck="false" placeholder="Optional note for your agent…"></textarea>
+    <div class="ed-foot">
+      <span id="sdMeta">Your agent is notified right away and can read the marks again later.</span>
+      <span class="spacer"></span>
+      <button id="sdCancel">Cancel</button>
+      <button id="sdSend" class="primary">Send</button>
+    </div>
+  </dialog>
+
+  <dialog id="codeDlg" aria-label="Generated code">
+    <div class="ed-head">
+      <span class="badge">CODE</span>
+      <span id="cdMeta" class="ad-where"></span>
+      <span class="spacer"></span>
+      <button data-code-lang="typescript" class="active">TypeScript</button>
+      <button data-code-lang="python">Python</button>
+    </div>
+    <textarea id="cdCode" readonly spellcheck="false"></textarea>
+    <div class="ed-foot">
+      <span>Generated from the model — edit the model, not the code.</span>
+      <span class="spacer"></span>
+      <button id="cdCopy">Copy</button>
+      <button id="cdClose" class="primary">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="switcher" aria-label="Quick switcher">
+    <div class="sw-head">
+      <span class="badge">JUMP</span>
+      <input id="swInput" placeholder="Search boards and canvases…" autocomplete="off" spellcheck="false" />
+      <button id="swClose" title="Close (Esc)">✕</button>
+    </div>
+    <div id="swList" class="sw-list"></div>
+    <div class="sw-foot">
+      <span>↑↓ select · ↵ open · esc close</span>
+      <span id="swCount"></span>
     </div>
   </dialog>
 
