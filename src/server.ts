@@ -1,9 +1,11 @@
 // Canvas HTTP server: REST API + SSE live updates + static UI.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import * as store from "./store";
 import * as eventLog from "./events";
+import { generateCode } from "./uml-codegen";
+import * as bundle from "./bundle";
 
 const PORT = Number(process.env.CANVAS_PORT ?? 4477);
 // Local-first by default: this server runs arbitrary user HTML and can read/write
@@ -21,10 +23,12 @@ const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
 export type Event =
   | { kind: "hello"; bootId: string }
   | { kind: "canvases" }
-  | { kind: "canvas"; canvasId: string; action: "created" | "updated" | "deleted"; nodeId?: string; title?: string }
-  | { kind: "focus"; canvasId: string; nodeId?: string }
+  | { kind: "canvas"; canvasId: string; action: "created" | "updated" | "deleted"; nodeId?: string; title?: string; session?: string }
+  | { kind: "focus"; canvasId: string; nodeId?: string; session?: string }
+  | { kind: "annotations"; canvasId: string; batch: store.AnnotationBatch; session?: string }
   | { kind: "ui-state"; canvasId: string; nodeId: string; state: unknown }
-  | { kind: "ui-event"; canvasId: string; nodeId: string; event: eventLog.UiEvent };
+  | ({ kind: "ui-shared"; canvasId: string; session?: string } & store.SharedChange)
+  | { kind: "ui-event"; canvasId: string; nodeId: string; event: eventLog.UiEvent; session?: string };
 
 function broadcast(ev: Event) {
   const chunk = enc.encode(`data: ${JSON.stringify(ev)}\n\n`);
@@ -53,10 +57,45 @@ function events(req: Request) {
   });
 }
 
+/** The workspace a canvas belongs to ("" for the default one). */
+function sessionOfCanvas(canvasId: string): string {
+  return store.listCanvases("*").find((c) => c.id === canvasId)?.session ?? "";
+}
+
+/** Tell the browsers about a canvas change, tagged with its workspace so other sessions can ignore it. */
+function canvasEvent(canvasId: string, action: "created" | "updated" | "deleted", extra: Record<string, unknown> = {}) {
+  const session = sessionOfCanvas(canvasId);
+  broadcast({ kind: "canvas", canvasId, action, ...(session ? { session } : {}), ...extra });
+}
+
 // ---- helpers ---------------------------------------------------------------
 const json = (data: unknown, status = 200) => Response.json(data, { status });
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 const body = async (req: Request) => { try { return await req.json(); } catch { return {}; } };
+
+// What the person is looking at, per canvas (in memory only; reported by the browser for the agent's get_canvas).
+const viewerFocus = new Map<string, { focusedNodeId: string | null; at: string }>();
+
+/** Write keys of a canvas's shared state and tell every board on it (only when something changed). */
+function writeShared(canvasId: string, values: unknown, replace = false): store.SharedChange {
+  const { canvas, change } = store.setShared(canvasId, values, { replace });
+  if (Object.keys(change.values).length || change.deleted.length) {
+    broadcast({ kind: "ui-shared", canvasId: canvas.id, ...change, ...(canvas.session ? { session: canvas.session } : {}) });
+  }
+  return change;
+}
+
+// ---- .acanvas bundles -------------------------------------------------------
+function bundlePath(input: unknown): string {
+  const p = resolveFolder(input);
+  return p.toLowerCase().endsWith(bundle.BUNDLE_EXTENSION) ? p : `${p}${bundle.BUNDLE_EXTENSION}`;
+}
+
+function idList(canvas: unknown, canvasIds: unknown): string[] {
+  const ids = Array.isArray(canvasIds) ? canvasIds.map(String).filter(Boolean) : [];
+  if (typeof canvas === "string" && canvas.trim()) ids.unshift(canvas.trim());
+  return [...new Set(ids)];
+}
 
 // ---- portable canvas folders ------------------------------------------------
 function resolveFolder(input: unknown): string {
@@ -72,12 +111,12 @@ function bundleFileName(id: string) {
   return `${safe || "canvas"}.canvas.json`;
 }
 
-function saveToFolder(folderInput: unknown, canvasIds: unknown) {
+function saveToFolder(folderInput: unknown, canvasIds: unknown, session?: string) {
   const folder = resolveFolder(folderInput);
   mkdirSync(folder, { recursive: true });
   const ids = Array.isArray(canvasIds) && canvasIds.length
     ? [...new Set(canvasIds.map(String))]
-    : store.listCanvases().map((c) => c.id);
+    : store.listCanvases(session || "*").map((c) => c.id);
   const saved: Array<{ id: string; name: string; file: string }> = [];
   for (const id of ids) {
     const canvas = store.getCanvas(id);
@@ -89,7 +128,7 @@ function saveToFolder(folderInput: unknown, canvasIds: unknown) {
   return { folder, saved };
 }
 
-function loadFromFolder(folderInput: unknown, namePrefix: unknown) {
+function loadFromFolder(folderInput: unknown, namePrefix: unknown, session?: string) {
   const folder = resolveFolder(folderInput);
   let files: string[];
   try {
@@ -114,7 +153,7 @@ function loadFromFolder(folderInput: unknown, namePrefix: unknown) {
     }
   }
   if (!snapshots.length) throw new store.HttpError(400, `no valid canvas files in ${folder}`);
-  const imported = store.importCanvasSnapshots(snapshots, typeof namePrefix === "string" ? namePrefix : "");
+  const imported = store.importCanvasSnapshots(snapshots, typeof namePrefix === "string" ? namePrefix : "", session);
   return { folder, imported, errors };
 }
 
@@ -133,7 +172,8 @@ const THEME = {
 
 /** Inject the canvas runtime (and this node's identity/state) into an HTML app. */
 function injectRuntime(html: string, node: store.CanvasNode, canvasId: string): string {
-  const prelude = JSON.stringify({ nodeId: node.id, canvasId, title: node.title, state: node.state ?? null, theme: THEME })
+  const shared = store.getShared(canvasId);
+  const prelude = JSON.stringify({ nodeId: node.id, canvasId, title: node.title, state: node.state ?? null, shared, theme: THEME })
     .replace(/</g, "\\u003c");
   const runtime = readFileSync(RUNTIME_FILE, "utf8").replace(/<\/script/gi, "<\\/script");
   const tag = `<script>window.__canvasHost=${prelude}</script>\n<script>\n${runtime}\n</script>`;
@@ -185,17 +225,89 @@ async function route(req: Request): Promise<Response> {
   // /api/events
   if (p[1] === "events" && m === "GET") return events(req);
 
+  // /api/boards — every board on every canvas (quick switcher index)
+  if (p[1] === "boards" && m === "GET") return json(store.listBoards(url.searchParams.get("session") ?? undefined));
+
+  // /api/sessions — the workspaces in use (the default workspace has id null)
+  if (p[1] === "sessions" && m === "GET") return json(store.listSessions());
+
+  // /api/annotations[/:id] — marks and comments the user put on canvases for the agent
+  if (p[1] === "annotations") {
+    if (p.length === 2 && m === "GET") {
+      const q = url.searchParams;
+      return json(store.listAnnotations(q.get("canvas") || undefined, q.get("status") || undefined));
+    }
+    if (p[2] === "resolve" && m === "POST") {
+      const { ids, reply } = await body(req);
+      const list = Array.isArray(ids) ? ids.map(String) : [];
+      if (!list.length) return json({ error: 'field "ids" is required' }, 400);
+      const resolved: string[] = [];
+      for (const id of list) {
+        try {
+          const { canvas, annotation } = store.updateAnnotation(id, { status: "resolved", ...(reply !== undefined ? { reply: String(reply) } : {}) });
+          canvasEvent(canvas.id, "updated");
+          resolved.push(annotation.id);
+        } catch {}
+      }
+      return json({ resolved });
+    }
+    if (p[2] && p.length === 3) {
+      if (m === "PATCH") {
+        const { canvas, annotation } = store.updateAnnotation(p[2], await body(req));
+        canvasEvent(canvas.id, "updated");
+        return json({ ...annotation, canvasId: canvas.id });
+      }
+      if (m === "DELETE") {
+        const { canvas, annotation } = store.deleteAnnotation(p[2]);
+        canvasEvent(canvas.id, "updated");
+        return json({ ok: true, id: annotation.id, canvasId: canvas.id });
+      }
+    }
+  }
+
   // /api/folders/save | /api/folders/load — portable .canvas.json folders
   if (p[1] === "folders") {
     if (p[2] === "save" && m === "POST") {
-      const { folder, canvasIds } = await body(req);
-      return json(saveToFolder(folder, canvasIds));
+      const { folder, canvasIds, session } = await body(req);
+      return json(saveToFolder(folder, canvasIds, typeof session === "string" ? session : undefined));
     }
     if (p[2] === "load" && m === "POST") {
-      const { folder, namePrefix } = await body(req);
-      const result = loadFromFolder(folder, namePrefix);
+      const { folder, namePrefix, session } = await body(req);
+      const result = loadFromFolder(folder, namePrefix, typeof session === "string" ? session : undefined);
       broadcast({ kind: "canvases" });
       return json(result);
+    }
+  }
+
+  // /api/bundles/import (raw .acanvas bytes from the browser) | /api/bundles/save | /api/bundles/load (files on disk)
+  if (p[1] === "bundles" && m === "POST") {
+    if (p[2] === "import") {
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      const q = url.searchParams;
+      const result = bundle.importBundle(bytes, { namePrefix: q.get("prefix") ?? "", session: q.get("session") ?? undefined });
+      broadcast({ kind: "canvases" });
+      return json({ imported: result.imported, root: result.root });
+    }
+    if (p[2] === "save") {
+      const { canvas, canvasIds, file, links } = await body(req);
+      const ids = idList(canvas, canvasIds);
+      const path = bundlePath(file);
+      const { bytes, manifest } = bundle.exportBundle(ids, { links: links !== false });
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, bytes);
+      return json({ file: path, bytes: bytes.length, root: manifest.root, canvases: manifest.canvases.map(({ id, name, mode }) => ({ id, name, mode })) });
+    }
+    if (p[2] === "load") {
+      const { file, namePrefix, session } = await body(req);
+      const path = bundlePath(file);
+      let bytes: Uint8Array;
+      try { bytes = new Uint8Array(readFileSync(path)); } catch { throw new store.HttpError(400, `bundle not found or unreadable: ${path}`); }
+      const result = bundle.importBundle(bytes, {
+        namePrefix: typeof namePrefix === "string" ? namePrefix : "",
+        session: typeof session === "string" ? session : undefined,
+      });
+      broadcast({ kind: "canvases" });
+      return json({ file: path, imported: result.imported, root: result.root });
     }
   }
 
@@ -214,34 +326,66 @@ async function route(req: Request): Promise<Response> {
   // /api/canvases[...]
   if (p[1] === "canvases") {
     if (p.length === 2) {
-      if (m === "GET") return json(store.listCanvases());
+      if (m === "GET") return json(store.listCanvases(url.searchParams.get("session") ?? undefined));
       if (m === "POST") {
-        const { name, mode, parentCanvasId } = await body(req);
-        const c = store.createCanvas(String(name || "Untitled"), mode, parentCanvasId);
+        const { name, mode, parentCanvasId, session } = await body(req);
+        const c = store.createCanvas(String(name || "Untitled"), mode, parentCanvasId, session);
         broadcast({ kind: "canvases" });
         return json(c, 201);
       }
     }
+    // /api/canvases/default?session=… — the "main" canvas of a workspace, created on first use
+    if (p[2] === "default" && m === "GET") {
+      const session = url.searchParams.get("session") ?? undefined;
+      const before = store.listCanvases("*").length;
+      const c = store.defaultCanvas(session);
+      if (store.listCanvases("*").length !== before) broadcast({ kind: "canvases" });
+      return json(c);
+    }
     const cid = p[2];
     if (p.length === 3) {
       if (m === "GET") {
-        const existed = store.listCanvases().some((c) => c.id === cid);
+        const existed = store.listCanvases("*").some((c) => c.id === cid);
         const c = store.getCanvas(cid);
         if (!existed) broadcast({ kind: "canvases" });
-        return json(c);
+        return json({ ...c, viewer: viewerFocus.get(cid) ?? null });
       }
       if (m === "PATCH") {
         const c = store.updateCanvas(cid, await body(req));
-        broadcast({ kind: "canvas", canvasId: cid, action: "updated" });
+        canvasEvent(cid, "updated");
         broadcast({ kind: "canvases" });
         return json(c);
       }
       if (m === "DELETE") {
         const affected = store.deleteCanvas(cid);
-        for (const id of affected) broadcast({ kind: "canvas", canvasId: id, action: "updated" });
+        viewerFocus.delete(cid);
+        for (const id of affected) canvasEvent(id, "updated");
         broadcast({ kind: "canvases" });
         return json({ ok: true });
       }
+    }
+
+    // /api/canvases/:id/shared — state shared by every UI board on the canvas (canvas.shared)
+    if (p[3] === "shared" && p.length === 4) {
+      if (m === "GET") return json({ canvasId: cid, ...store.getShared(cid) });
+      if (m === "PATCH" || m === "PUT") {
+        const { values, replace } = await body(req);
+        const change = writeShared(cid, values ?? {}, m === "PUT" || replace === true);
+        return json({ canvasId: cid, ...change });
+      }
+    }
+
+    // /api/canvases/:id/bundle?links=0 — download this canvas and everything that belongs with it as .acanvas
+    if (p[3] === "bundle" && m === "GET") {
+      const { bytes, manifest } = bundle.exportBundle([cid], { links: url.searchParams.get("links") !== "0" });
+      const name = (store.getCanvas(cid).name.replace(/[^a-z0-9._ -]+/gi, "-").trim() || manifest.root) + bundle.BUNDLE_EXTENSION;
+      return new Response(bytes, {
+        headers: {
+          "content-type": "application/zip",
+          "content-disposition": `attachment; filename="${name.replace(/"/g, "")}"`,
+          "cache-control": "no-store",
+        },
+      });
     }
 
     // /api/canvases/:id/links[/:to] — related canvases (symmetric)
@@ -250,15 +394,15 @@ async function route(req: Request): Promise<Response> {
         const { to } = await body(req);
         if (typeof to !== "string" || !to.trim()) return json({ error: 'field "to" is required' }, 400);
         const { canvas, linked } = store.linkCanvases(cid, to, true);
-        broadcast({ kind: "canvas", canvasId: canvas.id, action: "updated" });
-        broadcast({ kind: "canvas", canvasId: linked.id, action: "updated" });
+        canvasEvent(canvas.id, "updated");
+        canvasEvent(linked.id, "updated");
         broadcast({ kind: "canvases" });
         return json({ canvas, linked });
       }
       if (p[4] && m === "DELETE") {
         const { canvas, linked } = store.linkCanvases(cid, p[4], false);
-        broadcast({ kind: "canvas", canvasId: canvas.id, action: "updated" });
-        broadcast({ kind: "canvas", canvasId: linked.id, action: "updated" });
+        canvasEvent(canvas.id, "updated");
+        canvasEvent(linked.id, "updated");
         broadcast({ kind: "canvases" });
         return json({ canvas, linked });
       }
@@ -266,33 +410,136 @@ async function route(req: Request): Promise<Response> {
 
     if (p[3] === "nodes" && m === "POST") {
       const node = store.addNode(cid, await body(req));
-      broadcast({ kind: "canvas", canvasId: cid, action: "created", nodeId: node.id, title: node.title });
+      canvasEvent(cid, "created", { nodeId: node.id, title: node.title });
       broadcast({ kind: "canvases" });
       return json(node, 201);
     }
     if (p[3] === "positions" && m === "PATCH") {
       const { moves } = await body(req);
       const c = store.moveNodes(cid, Array.isArray(moves) ? moves : []);
-      broadcast({ kind: "canvas", canvasId: cid, action: "updated" });
+      canvasEvent(cid, "updated");
       return json(c);
     }
     if (p[3] === "edges" && m === "POST") {
       const { from, to, label } = await body(req);
       const { canvas, edge } = store.addEdge(from, to, label);
-      broadcast({ kind: "canvas", canvasId: canvas.id, action: "updated" });
+      canvasEvent(canvas.id, "updated");
       return json(edge, 201);
     }
     if (p[3] === "focus" && m === "POST") {
       store.getCanvas(cid);
       const { nodeId } = await body(req);
-      broadcast({ kind: "focus", canvasId: cid, nodeId });
+      broadcast({ kind: "focus", canvasId: cid, nodeId, ...(sessionOfCanvas(cid) ? { session: sessionOfCanvas(cid) } : {}) });
       return json({ ok: true, viewers: clients.size });
+    }
+    // /api/canvases/:id/uml[/...] — the UML model of a mode="uml" canvas
+    if (p[3] === "uml") {
+      const touched = () => canvasEvent(cid, "updated");
+      if (p.length === 4) {
+        if (m === "GET") return json(store.getUml(cid));
+        if (m === "PUT") { const model = store.setUml(cid, await body(req)); touched(); return json(model); }
+      }
+      if (p[4] === "code" && m === "GET") {
+        const lang = url.searchParams.get("lang") === "python" ? "python" : "typescript";
+        return json({ language: lang, code: generateCode(store.getUml(cid), lang) });
+      }
+      if (p[4] === "classes") {
+        if (p.length === 5 && m === "POST") {
+          const { cls, created } = store.umlDefineClass(cid, await body(req));
+          touched();
+          return json({ ...cls, created }, created ? 201 : 200);
+        }
+        if (p.length === 6 && m === "DELETE") {
+          const { removed } = store.umlRemoveClass(cid, p[5]);
+          touched();
+          return json({ ok: true, id: removed.id });
+        }
+      }
+      if (p[4] === "relations") {
+        if (p.length === 5 && m === "POST") {
+          const { relation, created } = store.umlRelate(cid, await body(req));
+          touched();
+          return json({ ...relation, created }, created ? 201 : 200);
+        }
+        if (p.length === 6 && m === "DELETE") {
+          store.umlUnrelate(cid, p[5]);
+          touched();
+          return json({ ok: true });
+        }
+      }
+      if (p[4] === "states" && p.length === 5 && m === "POST") {
+        const { state } = store.umlAddState(cid, await body(req));
+        touched();
+        return json(state, 201);
+      }
+      if (p[4] === "transitions" && p.length === 5 && m === "POST") {
+        const { transition } = store.umlAddTransition(cid, await body(req));
+        touched();
+        return json(transition, 201);
+      }
+      if (p[4] === "sequences") {
+        if (p.length === 5 && m === "POST") {
+          const { sequence, created } = store.umlAddSequence(cid, await body(req));
+          touched();
+          return json({ ...sequence, created }, created ? 201 : 200);
+        }
+        if (p.length === 7 && p[6] === "messages" && m === "POST") {
+          const { message } = store.umlAddMessage(cid, p[5], await body(req));
+          touched();
+          return json(message, 201);
+        }
+        if (p.length === 7 && p[6] === "fragments" && m === "POST") {
+          const { fragment } = store.umlAddFragment(cid, p[5], await body(req));
+          touched();
+          return json(fragment, 201);
+        }
+      }
+      if (p[4] === "positions" && m === "PATCH") {
+        const { moves } = await body(req);
+        store.umlMove(cid, moves);
+        touched();
+        return json({ ok: true });
+      }
+    }
+    // /api/canvases/:id/view — the browser reports which board the user is looking at (for get_canvas)
+    if (p[3] === "view" && m === "POST") {
+      const canvas = store.getCanvas(cid);
+      const { nodeId } = await body(req);
+      const id = typeof nodeId === "string" && nodeId ? nodeId : null;
+      if (id && !canvas.nodes.some((n) => n.id === id)) return json({ error: `node "${id}" is not on canvas "${cid}"` }, 400);
+      viewerFocus.set(cid, { focusedNodeId: id, at: new Date().toISOString() });
+      return json({ ok: true });
+    }
+    // /api/canvases/:id/annotations[/send] — the user's marks on this canvas
+    if (p[3] === "annotations") {
+      if (p.length === 4) {
+        if (m === "GET") return json(store.listAnnotations(cid, url.searchParams.get("status") || undefined));
+        if (m === "POST") {
+          const annotation = store.addAnnotation(cid, await body(req));
+          canvasEvent(cid, "updated");
+          return json(annotation, 201);
+        }
+      }
+      if (p[4] === "send" && m === "POST") {
+        const { ids, message } = await body(req);
+        const { batch, annotations } = store.sendAnnotations(cid, Array.isArray(ids) ? ids.map(String) : undefined, message);
+        broadcast({ kind: "annotations", canvasId: cid, batch, ...(store.getCanvas(cid).session ? { session: store.getCanvas(cid).session } : {}) });
+        canvasEvent(cid, "updated");
+        return json({ batch, sent: annotations.map((a) => a.id) });
+      }
     }
   }
 
   // /api/nodes/:id[/render|/app|/state|/events]
   if (p[1] === "nodes" && p[2]) {
     const nid = p[2];
+    // /api/nodes/:id/restore — undo a delete
+    if (p[3] === "restore" && m === "POST") {
+      const { canvas, node } = store.restoreNode(nid);
+      canvasEvent(canvas.id, "created", { nodeId: node.id, title: node.title });
+      broadcast({ kind: "canvases" });
+      return json({ ...node, canvasId: canvas.id });
+    }
     if ((p[3] === "render" || p[3] === "app") && m === "GET") {
       const { canvas, node } = store.findNode(nid);
       return renderStandalone(node, canvas.id);
@@ -312,7 +559,7 @@ async function route(req: Request): Promise<Response> {
       if (m === "POST") {
         const { type, payload } = await body(req);
         const ev = eventLog.recordEvent(canvas.id, node.id, type, payload);
-        broadcast({ kind: "ui-event", canvasId: canvas.id, nodeId: node.id, event: ev });
+        broadcast({ kind: "ui-event", canvasId: canvas.id, nodeId: node.id, event: ev, ...(canvas.session ? { session: canvas.session } : {}) });
         return json(ev, 201);
       }
       if (m === "GET") {
@@ -329,7 +576,7 @@ async function route(req: Request): Promise<Response> {
       if (m === "PATCH") {
         const patch = await body(req);
         const { canvas, node } = store.updateNode(nid, patch);
-        broadcast({ kind: "canvas", canvasId: canvas.id, action: "updated", nodeId: node.id, title: node.title });
+        canvasEvent(canvas.id, "updated", { nodeId: node.id, title: node.title });
         if (patch.state !== undefined) {
           broadcast({ kind: "ui-state", canvasId: canvas.id, nodeId: node.id, state: node.state ?? null });
         }
@@ -338,7 +585,7 @@ async function route(req: Request): Promise<Response> {
       if (m === "DELETE") {
         const canvas = store.deleteNode(nid);
         eventLog.removeNodeEvents(nid);
-        broadcast({ kind: "canvas", canvasId: canvas.id, action: "deleted", nodeId: nid });
+        canvasEvent(canvas.id, "deleted", { nodeId: nid });
         broadcast({ kind: "canvases" });
         return json({ ok: true });
       }
@@ -348,7 +595,7 @@ async function route(req: Request): Promise<Response> {
   // /api/edges/:id
   if (p[1] === "edges" && p[2] && m === "DELETE") {
     const canvas = store.deleteEdge(p[2]);
-    broadcast({ kind: "canvas", canvasId: canvas.id, action: "updated" });
+    canvasEvent(canvas.id, "updated");
     return json({ ok: true });
   }
 

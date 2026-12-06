@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from "nod
 import { join } from "node:path";
 
 export type NodeType = "html" | "diagram" | "note" | "card" | "group";
-export type CanvasMode = "board" | "diagram" | "ui";
+export type CanvasMode = "board" | "diagram" | "ui" | "uml";
 export type Author = "agent" | "user";
 
 export type DockNode =
@@ -50,6 +50,67 @@ export interface CanvasNode {
 
 export interface Edge { id: string; from: string; to: string; label?: string }
 
+// ---- annotations: marks and comments the user puts on a canvas for the agent ----
+export type AnnotationKind = "pin" | "text" | "stroke" | "arrow" | "rect";
+export type AnnotationStatus = "open" | "sent" | "resolved";
+
+export interface Annotation {
+  id: string;
+  kind: AnnotationKind;
+  text: string;           // comment (pin) or label (text); empty for drawings
+  nodeId?: string;        // board this mark is attached to — it moves with the board
+  x: number; y: number;   // position, relative to the board when nodeId is set
+  ax: number; ay: number; // absolute canvas position when it was made (fallback once the board is gone)
+  w: number; h: number;   // rect size
+  dx: number; dy: number; // arrow end, relative to x/y
+  points: number[];       // stroke points relative to x/y: x0,y0,x1,y1,…
+  color: string;
+  status: AnnotationStatus; // open = not sent yet, sent = with the agent, resolved = done (hidden)
+  reply: string;          // the agent's answer, shown on the mark
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnnotationBatch { id: string; annotationIds: string[]; message: string; at: string }
+
+// ---- UML model: classes, relations, state machines and interaction sequences (mode="uml") ----
+export interface UmlParam { name: string; type: string }
+export interface UmlAttribute { name: string; type: string; visibility: string; isStatic: boolean }
+export interface UmlOperation { name: string; params: UmlParam[]; returns: string; visibility: string; isAbstract: boolean; isStatic: boolean }
+export interface UmlClass {
+  id: string;
+  kind: "class" | "interface" | "enum";
+  name: string;
+  stereotype?: string; // e.g. "abstract", "entity"
+  attributes: UmlAttribute[];
+  operations: UmlOperation[];
+  values: string[]; // enum literals
+  x: number; y: number;
+}
+export type UmlRelationKind = "association" | "inheritance" | "realization" | "composition" | "aggregation" | "dependency";
+export interface UmlRelation {
+  id: string;
+  kind: UmlRelationKind;
+  from: string; to: string; // class ids
+  name?: string;
+  fromMult?: string; toMult?: string; // "1", "0..1", "0..*", "1..*"
+  fromRole?: string; toRole?: string;
+}
+export interface UmlState {
+  id: string;
+  name: string;
+  classId?: string; // the class whose state machine this state belongs to; unset = a standalone machine
+  entry?: string; exit?: string; do?: string;
+  initial: boolean; final: boolean;
+  x: number; y: number;
+}
+export interface UmlTransition { id: string; from: string; to: string; event?: string; guard?: string; action?: string }
+export interface UmlLifeline { id: string; name: string; classId?: string }
+export interface UmlMessage { id: string; from: string; to: string; name: string; kind: "sync" | "async" | "return" }
+export interface UmlFragment { id: string; kind: "alt" | "loop" | "opt" | "par"; guard: string; from: number; to: number }
+export interface UmlSequence { id: string; name: string; lifelines: UmlLifeline[]; messages: UmlMessage[]; fragments: UmlFragment[] }
+export interface UmlModel { classes: UmlClass[]; relations: UmlRelation[]; states: UmlState[]; transitions: UmlTransition[]; sequences: UmlSequence[] }
+
 export interface FlowStep {
   nodeId: string;
   caption: string;
@@ -66,10 +127,16 @@ export interface Canvas {
   id: string;
   name: string;
   mode?: CanvasMode;
+  session?: string; // workspace this canvas belongs to; unset = the default workspace
   layout?: DockLayout; // dockable workspace layout (used in mode="ui")
   parentCanvasId?: string;
   flows?: CanvasFlow[];
+  annotations?: Annotation[];
+  annotationBatches?: AnnotationBatch[];
+  uml?: UmlModel;
   links?: string[]; // related canvas ids (symmetric, persisted with both canvases)
+  shared?: Record<string, unknown>; // state shared by every UI board on the canvas (canvas.shared), by key
+  sharedRev?: number; // bumps on every change to `shared`, so boards can order updates
   createdAt: string;
   updatedAt: string;
   nodes: CanvasNode[];
@@ -123,18 +190,33 @@ function save(c: Canvas) {
   writeFileSync(join(DATA_DIR, `${c.id}.json`), JSON.stringify(c, null, 2));
 }
 
-export function listCanvases() {
+export function listCanvases(session?: string) {
+  const want = session ? session : undefined; // "" / omitted = the default workspace, "*" = every workspace
   return [...canvases.values()]
+    .filter((c) => session === "*" || (c.session ?? undefined) === want)
     .map((c) => ({
       id: c.id,
       name: c.name,
       mode: c.mode ?? "board",
+      ...(c.session ? { session: c.session } : {}),
       ...(c.parentCanvasId ? { parentCanvasId: c.parentCanvasId } : {}),
       links: c.links ?? [],
       nodes: c.nodes.length,
       updatedAt: c.updatedAt,
     }))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/** Workspaces in use, with how many canvases each holds (the default workspace has id null). */
+export function listSessions() {
+  const counts = new Map<string, number>();
+  for (const c of canvases.values()) {
+    const key = c.session ?? "";
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([id, canvases]) => ({ id: id || null, canvases }))
+    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""));
 }
 
 export function getCanvas(id: string): Canvas {
@@ -146,8 +228,16 @@ export function getCanvas(id: string): Canvas {
   return c;
 }
 
+/** Every board on every canvas (or of one workspace), as a flat index for the quick switcher. */
+export function listBoards(session?: string) {
+  const want = session ? session : undefined;
+  return [...canvases.values()]
+    .filter((c) => session === "*" || (c.session ?? undefined) === want)
+    .flatMap((c) => c.nodes.map((n) => ({ canvasId: c.id, canvasName: c.name, id: n.id, title: n.title, type: n.type })));
+}
+
 function parseMode(mode: unknown): CanvasMode {
-  return mode === "diagram" ? "diagram" : mode === "ui" ? "ui" : "board";
+  return mode === "diagram" ? "diagram" : mode === "ui" ? "ui" : mode === "uml" ? "uml" : "board";
 }
 
 function sanitizeDockNode(
@@ -208,15 +298,19 @@ function sanitizeDockLayout(raw: unknown, mapId?: (id: string) => string | undef
   return minimized.length ? { root, minimized } : { root };
 }
 
-export function createCanvas(name: string, mode: CanvasMode = "board", parentCanvasId?: string): Canvas {
-  let id = slugify(name);
-  for (let i = 2; canvases.has(id); i++) id = `${slugify(name)}-${i}`;
+/** Create a canvas. In a workspace its id is prefixed with the workspace slug, so ids never collide across sessions. */
+export function createCanvas(name: string, mode: CanvasMode = "board", parentCanvasId?: string, session?: string): Canvas {
+  const sess = optStr(session);
+  const base = sess ? `${slugify(sess)}-${slugify(name)}` : slugify(name);
+  let id = base;
+  for (let i = 2; canvases.has(id); i++) id = `${base}-${i}`;
   const validMode = parseMode(mode);
   const c: Canvas = {
     id,
     name,
     mode: validMode,
     ...(parentCanvasId ? { parentCanvasId: String(parentCanvasId) } : {}),
+    ...(sess ? { session: sess } : {}),
     createdAt: now(),
     updatedAt: now(),
     nodes: [],
@@ -226,6 +320,13 @@ export function createCanvas(name: string, mode: CanvasMode = "board", parentCan
   canvases.set(id, c);
   save(c);
   return c;
+}
+
+/** The "main" canvas of a workspace, created on first use. */
+export function defaultCanvas(session?: string): Canvas {
+  const sess = optStr(session);
+  const existing = [...canvases.values()].find((c) => (c.session ?? undefined) === sess && c.name.toLowerCase() === "main");
+  return existing ?? createCanvas("main", "board", undefined, sess);
 }
 
 export function updateCanvas(
@@ -240,7 +341,7 @@ export function updateCanvas(
 ): Canvas {
   const c = getCanvas(id);
   if (patch.name !== undefined && String(patch.name).trim()) c.name = String(patch.name).trim();
-  if (patch.mode === "board" || patch.mode === "diagram" || patch.mode === "ui") c.mode = patch.mode;
+  if (patch.mode === "board" || patch.mode === "diagram" || patch.mode === "ui" || patch.mode === "uml") c.mode = patch.mode;
   if (patch.layout !== undefined) {
     if (patch.layout === null) delete c.layout;
     else {
@@ -306,6 +407,27 @@ export function linkCanvases(a: string, b: string, on = true): { canvas: Canvas;
   return { canvas: ca, linked: cb };
 }
 
+/**
+ * The canvases that belong with `rootIds`: the roots, their drill-down canvases (subCanvasId) and child
+ * canvases (parentCanvasId), recursively, and with `links` also related canvases and everything that
+ * belongs with them. Parents are not followed: exporting a sub-canvas does not pull in the canvas above it.
+ */
+export function connectedCanvases(rootIds: string[], opts: { links?: boolean } = {}): Canvas[] {
+  const out = new Map<string, Canvas>();
+  const queue = rootIds.map((id) => getCanvas(id).id);
+  while (queue.length) {
+    const id = queue.shift()!;
+    if (out.has(id)) continue;
+    const c = canvases.get(id);
+    if (!c) continue;
+    out.set(id, c);
+    for (const n of c.nodes) if (n.subCanvasId && canvases.has(n.subCanvasId)) queue.push(n.subCanvasId);
+    for (const other of canvases.values()) if (other.parentCanvasId === id) queue.push(other.id);
+    if (opts.links) for (const l of c.links ?? []) if (canvases.has(l)) queue.push(l);
+  }
+  return [...out.values()];
+}
+
 export interface ImportedCanvas { originalId: string; id: string; name: string }
 
 const NODE_TYPES: NodeType[] = ["html", "diagram", "note", "card", "group"];
@@ -315,7 +437,7 @@ const NODE_TYPES: NodeType[] = ["html", "diagram", "note", "card", "group"];
  * never overwrites anything; references (links, parents, subCanvasId, edges,
  * group parents, flow steps) are remapped when their target is in the batch.
  */
-export function importCanvasSnapshots(snapshots: Canvas[], namePrefix = ""): ImportedCanvas[] {
+export function importCanvasSnapshots(snapshots: Canvas[], namePrefix = "", session?: string): ImportedCanvas[] {
   if (!Array.isArray(snapshots) || !snapshots.length) throw new HttpError(400, "no canvases to import");
 
   const seen = new Set<string>();
@@ -334,13 +456,15 @@ export function importCanvasSnapshots(snapshots: Canvas[], namePrefix = ""): Imp
       raw: data,
       name: namePrefix ? `${namePrefix}${baseName}` : baseName,
       mode: parseMode(data.mode),
+      // Imported into the caller's workspace when one is given, otherwise each canvas keeps its own.
+      session: optStr(session) ?? optStr(data.session),
     };
   });
 
   // Pass 1: create empty shells with fresh canvas ids.
   const idMap = new Map<string, string>();
   const shells = prepared.map((p) => {
-    const canvas = createCanvas(p.name, p.mode);
+    const canvas = createCanvas(p.name, p.mode, undefined, p.session);
     idMap.set(p.originalId, canvas.id);
     return { p, canvas };
   });
@@ -471,12 +595,46 @@ export function importCanvasSnapshots(snapshots: Canvas[], namePrefix = ""): Imp
         .filter((x): x is string => Boolean(x) && x !== canvas.id),
     )];
 
+    const annotationIdMap = new Map<string, string>();
+    const annotations: Annotation[] = [];
+    for (const ra of Array.isArray(data.annotations) ? data.annotations : []) {
+      const cleaned = cleanAnnotation(ra, (oldId) => nodeIdMap.get(oldId));
+      if (!cleaned) continue;
+      const oldId = optStr(ra.id);
+      const fresh = `a-${shortId()}`;
+      if (oldId) annotationIdMap.set(oldId, fresh);
+      cleaned.id = fresh;
+      annotations.push(cleaned);
+    }
+    const annotationBatches: AnnotationBatch[] = (Array.isArray(data.annotationBatches) ? data.annotationBatches : [])
+      .map((b: any) => ({
+        id: `b-${shortId()}`,
+        annotationIds: (Array.isArray(b?.annotationIds) ? b.annotationIds : [])
+          .map((x: unknown) => annotationIdMap.get(String(x)))
+          .filter((x): x is string => Boolean(x)),
+        message: String(b?.message ?? "").slice(0, MAX_TEXT),
+        at: typeof b?.at === "string" ? b.at : now(),
+      }))
+      .filter((b) => b.annotationIds.length)
+      .slice(-MAX_BATCHES);
+
     canvas.nodes = nodes;
     canvas.edges = edges;
     if (flows.length) canvas.flows = flows;
     else delete canvas.flows;
+    const uml = data.uml ? cleanUml(data.uml) : null;
+    if (uml && (uml.classes.length || uml.states.length || uml.sequences.length)) canvas.uml = uml;
+    if (annotations.length) canvas.annotations = annotations;
+    if (annotationBatches.length) canvas.annotationBatches = annotationBatches;
     if (links.length) canvas.links = links;
     else delete canvas.links;
+    if (data.shared && typeof data.shared === "object" && !Array.isArray(data.shared)) {
+      const shared = cleanShared(Object.entries(data.shared));
+      if (shared.size) {
+        canvas.shared = Object.fromEntries(shared);
+        canvas.sharedRev = 1;
+      }
+    }
     const remappedLayout = sanitizeDockLayout(data.layout, (oldId) => nodeIdMap.get(oldId));
     if (remappedLayout && (remappedLayout.root || remappedLayout.minimized?.length)) canvas.layout = remappedLayout;
     else delete canvas.layout;
@@ -657,7 +815,83 @@ export function setNodeState(nodeId: string, state: unknown): { canvas: Canvas; 
   return { canvas, node };
 }
 
-export function moveNodes(canvasId: string, moves: Array<{ id: string; x?: number; y?: number; w?: number; h?: number }>): Canvas {
+// ---- shared state: one keyed store per canvas that all its UI boards read and write ----
+const MAX_SHARED_KEYS = 200;
+const MAX_SHARED_KEY_LENGTH = 120;
+const MAX_SHARED_BYTES = 512 * 1024;
+
+/** What one write did: the keys it set (with their new values) and the keys it removed, at revision `rev`. */
+export interface SharedChange { rev: number; values: Record<string, unknown>; deleted: string[] }
+
+function sharedKey(raw: unknown): string {
+  const key = typeof raw === "string" ? raw.trim() : "";
+  if (!key) throw new HttpError(400, "shared state keys must be non-empty strings");
+  if (key.length > MAX_SHARED_KEY_LENGTH) throw new HttpError(400, `shared state key "${key.slice(0, 40)}…" is longer than ${MAX_SHARED_KEY_LENGTH} characters`);
+  if (key === "__proto__") throw new HttpError(400, 'shared state key "__proto__" is not allowed');
+  return key;
+}
+
+/** Check a whole shared map (count, keys, values, size) and return it as a clean Map. */
+function cleanShared(entries: Iterable<[string, unknown]>): Map<string, unknown> {
+  const out = new Map<string, unknown>();
+  for (const [k, v] of entries) {
+    if (v === null || v === undefined) continue;
+    out.set(sharedKey(k), normaliseState(v));
+  }
+  if (out.size > MAX_SHARED_KEYS) throw new HttpError(413, `shared state has ${out.size} keys, limit is ${MAX_SHARED_KEYS}`);
+  const bytes = JSON.stringify(Object.fromEntries(out)).length;
+  if (bytes > MAX_SHARED_BYTES) {
+    throw new HttpError(413, `shared state is ${Math.round(bytes / 1024)} KB, limit is ${MAX_SHARED_BYTES / 1024} KB`);
+  }
+  return out;
+}
+
+export function getShared(canvasId: string): { rev: number; values: Record<string, unknown> } {
+  const c = getCanvas(canvasId);
+  return { rev: c.sharedRev ?? 0, values: c.shared ?? {} };
+}
+
+/**
+ * Write keys of a canvas's shared state: a value of null removes its key. With `replace`, every key not
+ * in `values` is removed too. Keys whose value does not change are left alone; the revision bumps only
+ * when something did change.
+ */
+export function setShared(
+  canvasId: string,
+  values: unknown,
+  opts: { replace?: boolean } = {},
+): { canvas: Canvas; change: SharedChange } {
+  const c = getCanvas(canvasId);
+  if (!values || typeof values !== "object" || Array.isArray(values)) {
+    throw new HttpError(400, "shared state values must be an object of key → value (null removes a key)");
+  }
+  const patch = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(values)) patch.set(sharedKey(k), v);
+  const current = new Map(Object.entries(c.shared ?? {}));
+  const next = new Map(opts.replace ? [] : current);
+  for (const [k, v] of patch) {
+    if (v === null || v === undefined) next.delete(k);
+    else next.set(k, v);
+  }
+  const clean = cleanShared(next);
+
+  const changed: Record<string, unknown> = {};
+  const deleted: string[] = [];
+  for (const [k, v] of clean) {
+    if (!current.has(k) || JSON.stringify(current.get(k)) !== JSON.stringify(v)) changed[k] = v;
+  }
+  for (const k of current.keys()) if (!clean.has(k)) deleted.push(k);
+
+  if (Object.keys(changed).length || deleted.length) {
+    c.sharedRev = (c.sharedRev ?? 0) + 1;
+    if (clean.size) c.shared = Object.fromEntries(clean);
+    else delete c.shared;
+    save(c);
+  }
+  return { canvas: c, change: { rev: c.sharedRev ?? 0, values: changed, deleted } };
+}
+
+export function moveNodes(canvasId: string,moves: Array<{ id: string; x?: number; y?: number; w?: number; h?: number }>): Canvas {
   const c = getCanvas(canvasId);
   const byId = new Map(c.nodes.map((n) => [n.id, n]));
   const ts = now();
@@ -674,19 +908,61 @@ export function moveNodes(canvasId: string, moves: Array<{ id: string; x?: numbe
   return c;
 }
 
+// ---- undo: deleted nodes are remembered (in memory) so the UI can bring them back with the same ids ----
+interface DeletedNode { canvasId: string; node: CanvasNode; index: number; edges: Edge[]; children: string[] }
+const MAX_DELETED = 50;
+const deletedNodes = new Map<string, DeletedNode>();
+
 export function deleteNode(nodeId: string): Canvas {
   const { canvas } = findNode(nodeId);
+  const index = canvas.nodes.findIndex((n) => n.id === nodeId);
+  const node = canvas.nodes[index];
+  const edges = canvas.edges.filter((e) => e.from === nodeId || e.to === nodeId);
+  const children = canvas.nodes.filter((n) => n.parentId === nodeId).map((n) => n.id);
   canvas.nodes = canvas.nodes.filter((n) => n.id !== nodeId);
   for (const n of canvas.nodes) {
     if (n.parentId === nodeId) delete n.parentId;
   }
   canvas.edges = canvas.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
+  // Marks that were attached to this board stay where they are, as free-floating marks.
+  for (const a of canvas.annotations ?? []) {
+    if (a.nodeId !== nodeId) continue;
+    a.ax = node.x + a.x;
+    a.ay = node.y + a.y;
+    delete a.nodeId;
+  }
   if (canvas.layout) {
     const validIds = new Set(canvas.nodes.map((n) => n.id));
     canvas.layout = sanitizeDockLayout(canvas.layout, (nid) => (validIds.has(nid) ? nid : undefined));
   }
   save(canvas);
+  deletedNodes.set(nodeId, { canvasId: canvas.id, node: structuredClone(node), index, edges: structuredClone(edges), children });
+  if (deletedNodes.size > MAX_DELETED) deletedNodes.delete(deletedNodes.keys().next().value!);
   return canvas;
+}
+
+/** Re-insert a deleted node (same id, content, history, app state) together with its arrows and group membership. */
+export function restoreNode(nodeId: string): { canvas: Canvas; node: CanvasNode } {
+  const rec = deletedNodes.get(nodeId);
+  if (!rec) throw new HttpError(404, `node "${nodeId}" is not in the undo history`);
+  const canvas = getCanvas(rec.canvasId);
+  if (canvas.nodes.some((n) => n.id === nodeId)) throw new HttpError(409, `node "${nodeId}" already exists`);
+  deletedNodes.delete(nodeId);
+  const node = structuredClone(rec.node);
+  canvas.nodes.splice(Math.min(rec.index, canvas.nodes.length), 0, node);
+  for (const id of rec.children) {
+    const child = canvas.nodes.find((n) => n.id === id);
+    if (child && !child.parentId) child.parentId = nodeId;
+  }
+  const ids = new Set(canvas.nodes.map((n) => n.id));
+  for (const e of rec.edges) {
+    if (!ids.has(e.from) || !ids.has(e.to)) continue; // the other end is gone
+    if (canvas.edges.some((x) => x.id === e.id)) continue;
+    canvas.edges.push(structuredClone(e));
+  }
+  node.updatedAt = now();
+  save(canvas);
+  return { canvas, node };
 }
 
 export function addEdge(from: string, to: string, label?: string): { canvas: Canvas; edge: Edge } {
@@ -704,4 +980,466 @@ export function deleteEdge(edgeId: string): Canvas {
     if (i >= 0) { c.edges.splice(i, 1); save(c); return c; }
   }
   throw new HttpError(404, `edge "${edgeId}" not found`);
+}
+
+// ---- annotations ---------------------------------------------------------------
+const ANNOTATION_KINDS: AnnotationKind[] = ["pin", "text", "stroke", "arrow", "rect"];
+const MAX_ANNOTATIONS = 500;
+const MAX_BATCHES = 20;
+const MAX_POINTS = 4000;
+const MAX_TEXT = 4000;
+
+function cleanAnnotation(raw: any, mapNodeId?: (id: string) => string | undefined): Annotation | null {
+  if (!raw || typeof raw !== "object" || !ANNOTATION_KINDS.includes(raw.kind)) return null;
+  const nodeId = optStr(raw.nodeId);
+  const mapped = nodeId ? (mapNodeId ? mapNodeId(nodeId) : nodeId) : undefined;
+  const x = num(raw.x) ?? 0, y = num(raw.y) ?? 0;
+  const points = Array.isArray(raw.points) ? raw.points.slice(0, MAX_POINTS).map((p) => num(p) ?? 0) : [];
+  const created = typeof raw.createdAt === "string" ? raw.createdAt : now();
+  return {
+    id: optStr(raw.id) ?? `a-${shortId()}`,
+    kind: raw.kind,
+    text: String(raw.text ?? "").slice(0, MAX_TEXT),
+    ...(mapped ? { nodeId: mapped } : {}),
+    x, y,
+    ax: num(raw.ax) ?? x,
+    ay: num(raw.ay) ?? y,
+    w: Math.max(0, num(raw.w) ?? 0),
+    h: Math.max(0, num(raw.h) ?? 0),
+    dx: num(raw.dx) ?? 0,
+    dy: num(raw.dy) ?? 0,
+    points,
+    color: optStr(raw.color) ?? "#e05a5a",
+    status: raw.status === "sent" || raw.status === "resolved" ? raw.status : "open",
+    reply: String(raw.reply ?? "").slice(0, MAX_TEXT),
+    createdAt: created,
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : created,
+  };
+}
+
+function findAnnotation(id: string): { canvas: Canvas; annotation: Annotation } {
+  for (const canvas of canvases.values()) {
+    const annotation = canvas.annotations?.find((a) => a.id === id);
+    if (annotation) return { canvas, annotation };
+  }
+  throw new HttpError(404, `annotation "${id}" not found`);
+}
+
+/** Annotations of one canvas (or of all), newest last. status: open | sent | resolved | active (open + sent). */
+export function listAnnotations(canvasId?: string, status?: string) {
+  const list = canvasId ? [getCanvas(canvasId)] : [...canvases.values()];
+  return list.flatMap((c) =>
+    (c.annotations ?? [])
+      .filter((a) => !status || status === "all" || (status === "active" ? a.status !== "resolved" : a.status === status))
+      .map((a) => ({ ...a, canvasId: c.id, canvasName: c.name })),
+  );
+}
+
+export function addAnnotation(canvasId: string, input: Partial<Annotation>): Annotation {
+  const c = getCanvas(canvasId);
+  const a = cleanAnnotation(input);
+  if (!a) throw new HttpError(400, `kind must be one of ${ANNOTATION_KINDS.join(", ")}`);
+  a.id = `a-${shortId()}`;
+  a.createdAt = a.updatedAt = now();
+  if (a.nodeId && !c.nodes.some((n) => n.id === a.nodeId)) delete a.nodeId;
+  c.annotations = [...(c.annotations ?? []), a].slice(-MAX_ANNOTATIONS);
+  save(c);
+  return a;
+}
+
+export function updateAnnotation(id: string, patch: Partial<Annotation>): { canvas: Canvas; annotation: Annotation } {
+  const { canvas, annotation } = findAnnotation(id);
+  const merged = cleanAnnotation({ ...annotation, ...patch, id: annotation.id, kind: annotation.kind });
+  if (!merged) throw new HttpError(400, "invalid annotation");
+  merged.createdAt = annotation.createdAt;
+  merged.updatedAt = now();
+  if (merged.nodeId && !canvas.nodes.some((n) => n.id === merged.nodeId)) delete merged.nodeId;
+  canvas.annotations = (canvas.annotations ?? []).map((a) => (a.id === id ? merged : a));
+  save(canvas);
+  return { canvas, annotation: merged };
+}
+
+export function deleteAnnotation(id: string): { canvas: Canvas; annotation: Annotation } {
+  const { canvas, annotation } = findAnnotation(id);
+  canvas.annotations = (canvas.annotations ?? []).filter((a) => a.id !== id);
+  save(canvas);
+  return { canvas, annotation };
+}
+
+/** Mark annotations as sent to the agent and record the batch. ids omitted = everything still open. */
+export function sendAnnotations(canvasId: string, ids?: string[], message?: string): { canvas: Canvas; batch: AnnotationBatch; annotations: Annotation[] } {
+  const c = getCanvas(canvasId);
+  const wanted = ids?.length ? new Set(ids.map(String)) : null;
+  const list = (c.annotations ?? []).filter((a) => a.status !== "resolved" && (wanted ? wanted.has(a.id) : a.status === "open"));
+  if (!list.length) throw new HttpError(400, "there is nothing to send");
+  for (const a of list) { a.status = "sent"; a.updatedAt = now(); }
+  const batch: AnnotationBatch = {
+    id: `b-${shortId()}`,
+    annotationIds: list.map((a) => a.id),
+    message: String(message ?? "").slice(0, MAX_TEXT),
+    at: now(),
+  };
+  c.annotationBatches = [...(c.annotationBatches ?? []), batch].slice(-MAX_BATCHES);
+  save(c);
+  return { canvas: c, batch, annotations: list };
+}
+
+// ---- UML model -------------------------------------------------------------------
+const UML_RELATIONS: UmlRelationKind[] = ["association", "inheritance", "realization", "composition", "aggregation", "dependency"];
+const UML_FRAGMENTS = ["alt", "loop", "opt", "par"];
+export const EMPTY_UML: UmlModel = { classes: [], relations: [], states: [], transitions: [], sequences: [] };
+
+/** "name: type", "+ name: type", "static name: type" or { name, type, visibility, static } */
+function parseAttribute(raw: unknown): UmlAttribute | null {
+  if (typeof raw === "string") {
+    const m = /^\s*([+\-#~])?\s*((?:static\s+)?)([A-Za-z_$][\w$]*)\s*(?::\s*(.+))?$/.exec(raw);
+    if (!m) return null;
+    return { name: m[3], type: (m[4] ?? "any").trim(), visibility: m[1] ?? "+", isStatic: Boolean(m[2]) };
+  }
+  if (raw && typeof raw === "object") {
+    const o = raw as any;
+    const name = optStr(o.name);
+    if (!name) return null;
+    return { name, type: optStr(o.type) ?? "any", visibility: optStr(o.visibility) ?? "+", isStatic: Boolean(o.static) };
+  }
+  return null;
+}
+
+/** "place(item: Item, qty: number): Order", "+ place(): void", "abstract run()" or { name, params, returns, visibility, abstract, static } */
+function parseOperation(raw: unknown): UmlOperation | null {
+  const params = (list: unknown): UmlParam[] => (Array.isArray(list) ? list : []).map((p) => {
+    if (typeof p === "string") {
+      const [n, t] = p.split(":");
+      return { name: (n ?? "").trim(), type: (t ?? "any").trim() };
+    }
+    const o = (p ?? {}) as any;
+    return { name: optStr(o.name) ?? "", type: optStr(o.type) ?? "any" };
+  }).filter((p) => p.name);
+  if (typeof raw === "string") {
+    const head = raw.slice(0, Math.max(0, raw.indexOf("(")));
+    const m = /^\s*([+\-#~])?\s*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*(.+))?$/.exec(raw.replace(/\b(static|abstract)\b/g, "").replace(/^\s+/, ""));
+    if (!m) return null;
+    return {
+      name: m[2], params: params(m[3].split(",").map((s) => s.trim()).filter(Boolean)), returns: (m[4] ?? "void").trim(),
+      visibility: m[1] ?? "+", isAbstract: /\babstract\b/.test(head), isStatic: /\bstatic\b/.test(head),
+    };
+  }
+  if (raw && typeof raw === "object") {
+    const o = raw as any;
+    const name = optStr(o.name);
+    if (!name) return null;
+    return {
+      name, params: params(o.params), returns: optStr(o.returns ?? o.return) ?? "void",
+      visibility: optStr(o.visibility) ?? "+", isAbstract: Boolean(o.abstract), isStatic: Boolean(o.static),
+    };
+  }
+  return null;
+}
+
+function cleanUml(raw: unknown): UmlModel {
+  const src = (raw && typeof raw === "object" ? raw : {}) as any;
+  const m: UmlModel = structuredClone(EMPTY_UML);
+  for (const c of Array.isArray(src.classes) ? src.classes : []) {
+    if (!c || typeof c !== "object" || !optStr(c.name)) continue;
+    m.classes.push({
+      id: optStr(c.id) ?? `c-${shortId()}`,
+      kind: c.kind === "interface" || c.kind === "enum" ? c.kind : "class",
+      name: String(c.name),
+      ...(optStr(c.stereotype) ? { stereotype: optStr(c.stereotype) } : {}),
+      attributes: (Array.isArray(c.attributes) ? c.attributes : []).map(parseAttribute).filter((a): a is UmlAttribute => Boolean(a)),
+      operations: (Array.isArray(c.operations) ? c.operations : []).map(parseOperation).filter((o): o is UmlOperation => Boolean(o)),
+      values: (Array.isArray(c.values) ? c.values : []).map(String),
+      x: num(c.x) ?? 0, y: num(c.y) ?? 0,
+    });
+  }
+  const classIds = new Set(m.classes.map((c) => c.id));
+  for (const r of Array.isArray(src.relations) ? src.relations : []) {
+    if (!r || !UML_RELATIONS.includes(r.kind) || !classIds.has(r.from) || !classIds.has(r.to)) continue;
+    m.relations.push({
+      id: optStr(r.id) ?? `r-${shortId()}`, kind: r.kind, from: r.from, to: r.to,
+      ...(optStr(r.name) ? { name: optStr(r.name) } : {}),
+      ...(optStr(r.fromMult) ? { fromMult: optStr(r.fromMult) } : {}),
+      ...(optStr(r.toMult) ? { toMult: optStr(r.toMult) } : {}),
+      ...(optStr(r.fromRole) ? { fromRole: optStr(r.fromRole) } : {}),
+      ...(optStr(r.toRole) ? { toRole: optStr(r.toRole) } : {}),
+    });
+  }
+  for (const s of Array.isArray(src.states) ? src.states : []) {
+    if (!s || !optStr(s.name)) continue;
+    m.states.push({
+      id: optStr(s.id) ?? `s-${shortId()}`, name: String(s.name),
+      ...(s.classId && classIds.has(s.classId) ? { classId: s.classId } : {}),
+      ...(optStr(s.entry) ? { entry: optStr(s.entry) } : {}),
+      ...(optStr(s.exit) ? { exit: optStr(s.exit) } : {}),
+      ...(optStr(s.do) ? { do: optStr(s.do) } : {}),
+      initial: Boolean(s.initial), final: Boolean(s.final),
+      x: num(s.x) ?? 0, y: num(s.y) ?? 0,
+    });
+  }
+  const stateIds = new Set(m.states.map((s) => s.id));
+  for (const t of Array.isArray(src.transitions) ? src.transitions : []) {
+    if (!t || !stateIds.has(t.from) || !stateIds.has(t.to)) continue;
+    m.transitions.push({
+      id: optStr(t.id) ?? `t-${shortId()}`, from: t.from, to: t.to,
+      ...(optStr(t.event) ? { event: optStr(t.event) } : {}),
+      ...(optStr(t.guard) ? { guard: optStr(t.guard) } : {}),
+      ...(optStr(t.action) ? { action: optStr(t.action) } : {}),
+    });
+  }
+  for (const q of Array.isArray(src.sequences) ? src.sequences : []) {
+    if (!q || !optStr(q.name)) continue;
+    const lifelines = (Array.isArray(q.lifelines) ? q.lifelines : []).map((l: any) => {
+      const name = typeof l === "string" ? l : optStr(l?.name);
+      if (!name) return null;
+      const classId = typeof l === "object" && l?.classId && classIds.has(l.classId) ? l.classId : undefined;
+      return { id: optStr(l?.id) ?? `l-${shortId()}`, name, ...(classId ? { classId } : {}) } as UmlLifeline;
+    }).filter((l): l is UmlLifeline => Boolean(l));
+    const lifelineIds = new Set(lifelines.map((l) => l.id));
+    const messages = (Array.isArray(q.messages) ? q.messages : [])
+      .filter((x: any) => x && lifelineIds.has(x.from) && lifelineIds.has(x.to) && optStr(x.name))
+      .map((x: any) => ({
+        id: optStr(x.id) ?? `m-${shortId()}`, from: x.from, to: x.to, name: String(x.name),
+        kind: x.kind === "async" || x.kind === "return" ? x.kind : "sync",
+      })) as UmlMessage[];
+    const fragments = (Array.isArray(q.fragments) ? q.fragments : [])
+      .filter((f: any) => f && UML_FRAGMENTS.includes(f.kind) && Number.isInteger(f.from) && Number.isInteger(f.to))
+      .map((f: any) => ({ id: optStr(f.id) ?? `f-${shortId()}`, kind: f.kind, guard: String(f.guard ?? ""), from: f.from, to: f.to })) as UmlFragment[];
+    m.sequences.push({ id: optStr(q.id) ?? `q-${shortId()}`, name: String(q.name), lifelines, messages, fragments });
+  }
+  return m;
+}
+
+function umlOf(c: Canvas): UmlModel {
+  if (!c.uml) c.uml = structuredClone(EMPTY_UML);
+  return c.uml;
+}
+
+export function getUml(canvasId: string): UmlModel {
+  return umlOf(getCanvas(canvasId));
+}
+
+export function setUml(canvasId: string, raw: unknown): UmlModel {
+  const c = getCanvas(canvasId);
+  c.uml = cleanUml(raw);
+  save(c);
+  return c.uml;
+}
+
+const findClass = (m: UmlModel, ref: unknown) => {
+  const r = String(ref ?? "").trim().toLowerCase();
+  return m.classes.find((c) => c.id === ref || c.name.toLowerCase() === r);
+};
+const findState = (m: UmlModel, ref: unknown) => {
+  const r = String(ref ?? "").trim().toLowerCase();
+  return m.states.find((s) => s.id === ref || s.name.toLowerCase() === r);
+};
+const findSequence = (m: UmlModel, ref: unknown) => {
+  const r = String(ref ?? "").trim().toLowerCase();
+  return m.sequences.find((q) => q.id === ref || q.name.toLowerCase() === r);
+};
+
+/** Create a class, or replace the one with the same name. Attributes/operations are strings or objects. */
+export function umlDefineClass(canvasId: string, input: any): { canvas: Canvas; cls: UmlClass; created: boolean } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const name = optStr(input?.name);
+  if (!name) throw new HttpError(400, "name is required");
+  const existing = m.classes.find((x) => x.id === input.id || x.name.toLowerCase() === name.toLowerCase());
+  const cls: UmlClass = {
+    id: existing?.id ?? `c-${shortId()}`,
+    kind: input.kind === "interface" || input.kind === "enum" ? input.kind : existing?.kind ?? "class",
+    name,
+    ...(optStr(input.stereotype) ? { stereotype: optStr(input.stereotype) } : {}),
+    attributes: (Array.isArray(input.attributes) ? input.attributes : existing?.attributes ?? []).map(parseAttribute).filter((a): a is UmlAttribute => Boolean(a)),
+    operations: (Array.isArray(input.operations) ? input.operations : existing?.operations ?? []).map(parseOperation).filter((o): o is UmlOperation => Boolean(o)),
+    values: (Array.isArray(input.values) ? input.values : existing?.values ?? []).map(String),
+    x: num(input.x) ?? existing?.x ?? 0,
+    y: num(input.y) ?? existing?.y ?? 0,
+  };
+  if (existing) {
+    m.classes[m.classes.indexOf(existing)] = cls;
+  } else {
+    const i = m.classes.length; // next cell of a 3-column grid
+    if (num(input.x) === undefined) cls.x = (i % 3) * 300;
+    if (num(input.y) === undefined) cls.y = Math.floor(i / 3) * 240;
+    m.classes.push(cls);
+  }
+  save(c);
+  return { canvas: c, cls, created: !existing };
+}
+
+/** Remove a class together with its relations and the state machine that belongs to it. */
+export function umlRemoveClass(canvasId: string, ref: string): { canvas: Canvas; removed: UmlClass } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const cls = findClass(m, ref);
+  if (!cls) throw new HttpError(404, `class "${ref}" not found`);
+  const stateIds = new Set(m.states.filter((s) => s.classId === cls.id).map((s) => s.id));
+  m.classes = m.classes.filter((x) => x.id !== cls.id);
+  m.relations = m.relations.filter((r) => r.from !== cls.id && r.to !== cls.id);
+  m.states = m.states.filter((s) => s.classId !== cls.id);
+  m.transitions = m.transitions.filter((t) => !stateIds.has(t.from) && !stateIds.has(t.to));
+  for (const q of m.sequences) for (const l of q.lifelines) if (l.classId === cls.id) delete l.classId;
+  save(c);
+  return { canvas: c, removed: cls };
+}
+
+export function umlRelate(canvasId: string, input: any): { canvas: Canvas; relation: UmlRelation; created: boolean } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const kind: UmlRelationKind = UML_RELATIONS.includes(input?.kind) ? input.kind : "association";
+  const from = findClass(m, input?.from), to = findClass(m, input?.to);
+  if (!from || !to) throw new HttpError(400, `unknown class "${!from ? input?.from : input?.to}"`);
+  if (from === to) throw new HttpError(400, "a class cannot relate to itself");
+  const dup = m.relations.find((r) => r.from === from.id && r.to === to.id && r.kind === kind);
+  const relation: UmlRelation = {
+    id: dup?.id ?? `r-${shortId()}`, kind, from: from.id, to: to.id,
+    ...(optStr(input.name) ? { name: optStr(input.name) } : {}),
+    ...(optStr(input.fromMult ?? input.from_mult) ? { fromMult: optStr(input.fromMult ?? input.from_mult) } : {}),
+    ...(optStr(input.toMult ?? input.to_mult) ? { toMult: optStr(input.toMult ?? input.to_mult) } : {}),
+    ...(optStr(input.fromRole ?? input.from_role) ? { fromRole: optStr(input.fromRole ?? input.from_role) } : {}),
+    ...(optStr(input.toRole ?? input.to_role) ? { toRole: optStr(input.toRole ?? input.to_role) } : {}),
+  };
+  if (dup) m.relations[m.relations.indexOf(dup)] = relation;
+  else m.relations.push(relation);
+  save(c);
+  return { canvas: c, relation, created: !dup };
+}
+
+export function umlUnrelate(canvasId: string, id: string): { canvas: Canvas; removed: UmlRelation } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const relation = m.relations.find((r) => r.id === id);
+  if (!relation) throw new HttpError(404, `relation "${id}" not found`);
+  m.relations = m.relations.filter((r) => r.id !== id);
+  save(c);
+  return { canvas: c, removed: relation };
+}
+
+export function umlAddState(canvasId: string, input: any): { canvas: Canvas; state: UmlState } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const name = optStr(input?.name);
+  if (!name) throw new HttpError(400, "name is required");
+  let classId: string | undefined;
+  const classRef = optStr(input.class ?? input.class_id);
+  if (classRef) {
+    const cls = findClass(m, classRef);
+    if (!cls) throw new HttpError(400, `unknown class "${classRef}"`);
+    classId = cls.id;
+  }
+  const machine = m.states.filter((s) => (s.classId ?? "") === (classId ?? ""));
+  if (machine.some((s) => s.name.toLowerCase() === name.toLowerCase())) throw new HttpError(409, `state "${name}" already exists in this state machine`);
+  const i = machine.length;
+  const state: UmlState = {
+    id: `s-${shortId()}`, name, ...(classId ? { classId } : {}),
+    ...(optStr(input.entry) ? { entry: optStr(input.entry) } : {}),
+    ...(optStr(input.exit) ? { exit: optStr(input.exit) } : {}),
+    ...(optStr(input.do) ? { do: optStr(input.do) } : {}),
+    initial: Boolean(input.initial), final: Boolean(input.final),
+    x: num(input.x) ?? (i % 4) * 340,
+    y: num(input.y) ?? Math.floor(i / 4) * 160,
+  };
+  if (state.initial) for (const s of machine) s.initial = false; // one initial state per machine
+  m.states.push(state);
+  save(c);
+  return { canvas: c, state };
+}
+
+export function umlAddTransition(canvasId: string, input: any): { canvas: Canvas; transition: UmlTransition } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const from = findState(m, input?.from), to = findState(m, input?.to);
+  if (!from || !to) throw new HttpError(400, `unknown state "${!from ? input?.from : input?.to}"`);
+  if ((from.classId ?? "") !== (to.classId ?? "")) throw new HttpError(400, "those states belong to different state machines");
+  const transition: UmlTransition = {
+    id: `t-${shortId()}`, from: from.id, to: to.id,
+    ...(optStr(input.event) ? { event: optStr(input.event) } : {}),
+    ...(optStr(input.guard) ? { guard: optStr(input.guard) } : {}),
+    ...(optStr(input.action) ? { action: optStr(input.action) } : {}),
+  };
+  m.transitions.push(transition);
+  save(c);
+  return { canvas: c, transition };
+}
+
+export function umlAddSequence(canvasId: string, input: any): { canvas: Canvas; sequence: UmlSequence; created: boolean } {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const name = optStr(input?.name);
+  if (!name) throw new HttpError(400, "name is required");
+  const wanted = (Array.isArray(input.lifelines) ? input.lifelines : []).map((l: any) => {
+    if (typeof l === "string") return { name: l, classId: undefined as string | undefined };
+    const classRef = optStr(l?.class ?? l?.class_id);
+    return { name: optStr(l?.name) ?? "", classId: classRef ? findClass(m, classRef)?.id : undefined };
+  }).filter((l: any) => l.name);
+  if (!wanted.length) throw new HttpError(400, "lifelines are required");
+  let sequence = findSequence(m, name);
+  const created = !sequence;
+  if (!sequence) {
+    sequence = { id: `q-${shortId()}`, name, lifelines: [], messages: [], fragments: [] };
+    m.sequences.push(sequence);
+  }
+  for (const w of wanted) {
+    if (sequence.lifelines.some((l) => l.name.toLowerCase() === w.name.toLowerCase())) continue;
+    sequence.lifelines.push({ id: `l-${shortId()}`, name: w.name, ...(w.classId ? { classId: w.classId } : {}) });
+  }
+  save(c);
+  return { canvas: c, sequence, created };
+}
+
+function sequenceOrThrow(m: UmlModel, ref: unknown): UmlSequence {
+  const q = findSequence(m, ref);
+  if (!q) throw new HttpError(404, `sequence "${ref}" not found`);
+  return q;
+}
+
+export function umlAddMessage(canvasId: string, seqRef: string, input: any): { canvas: Canvas; sequence: UmlSequence; message: UmlMessage } {
+  const c = getCanvas(canvasId);
+  const sequence = sequenceOrThrow(umlOf(c), seqRef);
+  const lifeline = (ref: unknown) => {
+    const r = String(ref ?? "").trim().toLowerCase();
+    const l = sequence.lifelines.find((x) => x.id === ref || x.name.toLowerCase() === r);
+    if (!l) throw new HttpError(400, `unknown lifeline "${ref}" in sequence "${sequence.name}"`);
+    return l;
+  };
+  const name = optStr(input?.name);
+  if (!name) throw new HttpError(400, "name is required");
+  const message: UmlMessage = {
+    id: `m-${shortId()}`, from: lifeline(input.from).id, to: lifeline(input.to).id, name,
+    kind: input.kind === "async" || input.kind === "return" ? input.kind : "sync",
+  };
+  sequence.messages.push(message);
+  save(c);
+  return { canvas: c, sequence, message };
+}
+
+/** A combined fragment over a range of messages (0-based indexes, inclusive). */
+export function umlAddFragment(canvasId: string, seqRef: string, input: any): { canvas: Canvas; sequence: UmlSequence; fragment: UmlFragment } {
+  const c = getCanvas(canvasId);
+  const sequence = sequenceOrThrow(umlOf(c), seqRef);
+  const kind = UML_FRAGMENTS.includes(input?.kind) ? input.kind : "alt";
+  const from = Number(input?.from), to = Number(input?.to);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to >= sequence.messages.length) {
+    throw new HttpError(400, `from/to must be message indexes with 0 <= from <= to < ${sequence.messages.length}`);
+  }
+  const fragment: UmlFragment = { id: `f-${shortId()}`, kind, guard: String(input.guard ?? ""), from, to };
+  sequence.fragments.push(fragment);
+  save(c);
+  return { canvas: c, sequence, fragment };
+}
+
+/** Move class or state boxes (the user's drag on the diagram). */
+export function umlMove(canvasId: string, moves: Array<{ kind: string; id: string; x: number; y: number }>): Canvas {
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  for (const mv of Array.isArray(moves) ? moves : []) {
+    const list = mv.kind === "state" ? m.states : mv.kind === "class" ? m.classes : [];
+    const item = list.find((x) => x.id === mv.id);
+    if (!item) continue;
+    if (num(mv.x) !== undefined) item.x = num(mv.x)!;
+    if (num(mv.y) !== undefined) item.y = num(mv.y)!;
+  }
+  save(c);
+  return c;
 }

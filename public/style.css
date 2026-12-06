@@ -80,17 +80,25 @@ button.primary:hover { background: var(--accent-hi); }
 /* ---- toolbar ---- */
 #toolbar {
   position: fixed; top: 12px; left: 12px; right: 12px; z-index: 20;
-  display: flex; gap: 8px; align-items: center; pointer-events: none;
+  display: flex; flex-wrap: wrap; gap: 8px; row-gap: 6px; align-items: center; pointer-events: none;
 }
+#zoomGroup, #statusGroup { margin-left: auto; }
 #toolbar > * { pointer-events: auto; }
+#toolbar button, #toolbar select, .brand { white-space: nowrap; }
 .spacer { flex: 1; }
 .group {
   display: flex; gap: 2px; align-items: center;
   background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 4px;
 }
 .brand { font-weight: 700; padding: 0 8px; letter-spacing: .02em; }
-#canvasSel { max-width: 220px; font-weight: 600; }
+#canvasSel { max-width: 160px; font-weight: 600; }
 #zoomPct { min-width: 56px; font-variant-numeric: tabular-nums; }
+.session-chip {
+  max-width: 130px; overflow: hidden; text-overflow: ellipsis;
+  color: var(--accent-soft); background: var(--accent-deep); border: 1px solid var(--accent-border);
+  font-size: 11.5px; padding: 3px 8px;
+}
+.session-chip[hidden] { display: none; }
 .status { padding: 0 8px; font-size: 12px; }
 .status.on { color: var(--ok); }
 .status.off { color: var(--err); }
@@ -102,7 +110,7 @@ body.linking .node { cursor: crosshair; }
 
 /* ---- breadcrumbs (drill-down subgraphs) ---- */
 #breadcrumbs {
-  position: fixed; top: 64px; left: 12px; z-index: 19;
+  position: fixed; top: var(--bar-top, 64px); left: 12px; z-index: 19;
   display: flex; align-items: center; gap: 4px;
   background: var(--panel);
   border: 1px solid var(--border); border-radius: 10px; padding: 5px 8px;
@@ -119,7 +127,7 @@ body.linking .node { cursor: crosshair; }
 
 /* ---- flow walkthrough bar ---- */
 #flowbar {
-  position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 18;
+  position: fixed; top: var(--bar-top, 64px); left: 50%; transform: translateX(-50%); z-index: 18;
   display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 440px);
   background: var(--panel);
   border: 1px solid var(--border); border-radius: 12px; padding: 6px 10px;
@@ -142,7 +150,7 @@ body.linking .node { cursor: crosshair; }
 
 /* ---- inspector drawer (diagram mode) ---- */
 #inspector {
-  position: fixed; top: 64px; right: 12px; bottom: 38px; width: 370px; z-index: 19;
+  position: fixed; top: var(--bar-top, 64px); right: 12px; bottom: 38px; width: 370px; z-index: 19;
   display: flex; flex-direction: column;
   background: var(--panel);
   border: 1px solid var(--border); border-radius: 12px;
@@ -187,6 +195,7 @@ body.linking .node { cursor: crosshair; }
 #hint {
   position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
   color: var(--muted); font-size: 12px; pointer-events: none; z-index: 5;
+  white-space: nowrap; max-width: calc(100vw - 24px); overflow: hidden; text-overflow: ellipsis;
 }
 
 #empty {
@@ -195,6 +204,205 @@ body.linking .node { cursor: crosshair; }
 }
 #empty h2 { color: var(--text); margin: 0 0 6px; }
 #empty[hidden] { display: none; }
+
+/* ---- board focus (board mode): one board lit, the rest dimmed hop targets ---- */
+#focusbar {
+  position: fixed; bottom: 34px; left: 50%; transform: translateX(-50%); z-index: 18;
+  display: flex; align-items: center; gap: 4px; max-width: calc(100vw - 24px);
+  background: var(--panel); border: 1px solid var(--accent-border); border-radius: 12px; padding: 4px 6px;
+  animation: slidein .16s ease-out;
+}
+#focusbar[hidden] { display: none; }
+#focusbar button { padding: 3px 9px; color: var(--muted); font-size: 13px; line-height: 1.2; }
+#focusbar button:hover { color: var(--bright); background: var(--surface-2); }
+#focusExit { color: var(--accent-soft); font-weight: 600; font-size: 12px; }
+.focus-name {
+  max-width: 320px; min-width: 0; padding: 0 4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 600; color: var(--bright);
+}
+.focus-count { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.node.focused { box-shadow: 0 0 0 1px var(--accent), 0 16px 48px #000a; }
+body.mode-board.has-focus .node.dim { opacity: .38; cursor: pointer; }
+body.mode-board.has-focus .node.dim:hover { opacity: .78; }
+/* A dimmed board is a hop target, not an app: let clicks through the iframe reach the canvas. */
+body.mode-board.has-focus .node.dim iframe { pointer-events: none; }
+
+/* ---- UML mode: class diagrams, state machines, sequences ---- */
+#uml { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; z-index: 2; }
+body:not(.mode-uml) #uml { display: none; }
+#uml text { font: 13px var(--font-mono); fill: var(--text); }
+.uml-box { fill: var(--surface); stroke: var(--border-2); stroke-width: 1.5; }
+.uml-head { fill: var(--surface-2); stroke: var(--border-2); stroke-width: 1.5; }
+.uml-name { font-weight: 700; fill: var(--bright); }
+.uml-stereo { font-size: 11px; fill: var(--muted); }
+.uml-line { font-size: 12.5px; }
+.uml-sep { stroke: var(--border-2); stroke-width: 1; }
+.uml-edge { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.uml-edge.dashed, .uml-box.dashed { stroke-dasharray: 6 4; }
+.uml-marker { fill: var(--bg); stroke: var(--muted); stroke-width: 1.5; }
+.uml-marker.solid { fill: var(--muted); }
+.uml-marker.open { fill: none; }
+.uml-label { font-size: 12px; fill: var(--bright); paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; }
+.uml-class, .uml-state { cursor: grab; }
+.uml-class:hover .uml-box, .uml-state:hover .uml-box { stroke: var(--accent-border); }
+.uml-class.selected .uml-box, .uml-state.selected .uml-box, .uml-lifeline.selected .uml-box { stroke: var(--accent); stroke-width: 2; }
+.uml-initial { fill: var(--bright); }
+.uml-final { fill: var(--bg); stroke: var(--bright); stroke-width: 1.5; }
+.uml-final-dot { fill: var(--bright); }
+.uml-frag-tag { fill: var(--surface-2); stroke: var(--border-2); stroke-width: 1; }
+#umlbar {
+  position: fixed; top: var(--bar-top, 64px); left: 50%; transform: translateX(-50%); z-index: 18;
+  display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 24px);
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 6px 10px;
+}
+#umlbar[hidden] { display: none; }
+#umlbar .flow-pills { overflow-x: auto; max-width: min(760px, calc(100vw - 220px)); scrollbar-width: none; }
+.uml-count { color: var(--faint); font-weight: 500; margin-left: 4px; }
+#codeDlg {
+  width: min(860px, calc(100vw - 32px)); height: min(720px, calc(100vh - 32px));
+  padding: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text);
+}
+#codeDlg[open] { display: flex; flex-direction: column; }
+#codeDlg::backdrop { background: #0009; }
+#codeDlg [data-code-lang].active { background: var(--accent); color: var(--accent-fg); font-weight: 700; }
+#cdCode { flex: 1; resize: none; border: 0; outline: none; padding: 12px 14px; background: var(--bg-deep); font: 12.5px/1.5 var(--font-mono); white-space: pre; tab-size: 2; }
+
+/* ---- annotations: the user's marks on the canvas ---- */
+/* Marks always sit above the boards — including a board that was raised by selecting it. */
+#annots { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; z-index: 100000; }
+#pins { position: absolute; left: 0; top: 0; z-index: 100001; }
+.ann-stroke, .ann-line { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.ann-rect { fill-opacity: .08; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.ann-draft { opacity: .65; }
+.ann-sent { opacity: .5; }
+.pin {
+  position: absolute; width: 22px; height: 22px; margin: -26px 0 0 -11px; padding: 0;
+  display: grid; place-items: center; border-radius: 50%;
+  background: var(--pin, var(--err)); color: #fff; border: 2px solid var(--bg);
+  font: 700 11px/1 var(--font-mono); cursor: pointer; box-shadow: 0 2px 8px #000a;
+  transform: scale(calc(1 / var(--k, 1))); transform-origin: 11px 26px;
+}
+.pin:hover { filter: brightness(1.15); }
+.pin.ann-sent { opacity: .8; }
+.ann-label {
+  position: absolute; margin: -9px 0 0 8px; padding: 2px 7px; white-space: nowrap; cursor: pointer;
+  font: 700 13px/1.3 var(--font-mono); background: color-mix(in srgb, var(--bg) 86%, transparent);
+  border: 1px solid currentColor; border-radius: 6px;
+  transform: scale(calc(1 / var(--k, 1))); transform-origin: 0 9px;
+}
+body.annotating #viewport { cursor: crosshair; }
+/* While annotating, the pointer draws on the canvas instead of reaching the boards. */
+body.annotating .node { pointer-events: none !important; }
+body.annotating .node-html .body iframe { pointer-events: none !important; }
+
+#annotbar {
+  position: fixed; top: var(--bar-top, 64px); left: 50%; transform: translateX(-50%); z-index: 18;
+  display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 24px);
+  background: var(--panel); border: 1px solid var(--accent-border); border-radius: 12px; padding: 5px 8px;
+  animation: slidein .16s ease-out;
+}
+#annotbar[hidden] { display: none; }
+#annotbar [data-ann-tool].active { background: var(--accent); color: var(--accent-fg); font-weight: 700; }
+#annColors button { width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 2px solid transparent; }
+#annColors button:hover { background: var(--ann-c); }
+#annColors button.active { border-color: var(--bright); background: var(--ann-c); }
+#annColors button[data-ann-color="#e05a5a"] { --ann-c: #e05a5a; }
+#annColors button[data-ann-color="#d4a843"] { --ann-c: #d4a843; }
+#annColors button[data-ann-color="#7ab4e8"] { --ann-c: #7ab4e8; }
+#annColors button[data-ann-color="#4caf82"] { --ann-c: #4caf82; }
+#annSend:disabled { opacity: .45; cursor: default; }
+#annCount { font-weight: 500; opacity: .85; }
+
+#annotDlg, #sendDlg {
+  width: min(460px, calc(100vw - 32px)); padding: 0;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text);
+}
+#annotDlg[open], #sendDlg[open] { display: flex; flex-direction: column; }
+#annotDlg::backdrop, #sendDlg::backdrop { background: #0009; }
+.ad-where { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#adText, #sdMessage {
+  resize: none; border: 0; outline: none; padding: 12px 14px; min-height: 110px;
+  background: var(--bg-deep); font: 13px/1.5 var(--font-mono);
+}
+.ad-reply { padding: 8px 14px; border-top: 1px solid var(--border); color: var(--accent-soft); font-size: 12px; }
+.ad-reply[hidden] { display: none; }
+
+/* a clean frame for #box=… screenshots: boards and marks only */
+body.framing #toolbar, body.framing #hint, body.framing #minimap, body.framing #focusbar,
+body.framing #navdock, body.framing #annotbar, body.framing #flowbar, body.framing #breadcrumbs,
+body.framing #toasts, body.framing #inspector { display: none !important; }
+
+/* ---- quick switcher (⌘K) ---- */
+#switcher {
+  width: min(620px, calc(100vw - 32px)); max-height: min(560px, calc(100vh - 32px));
+  padding: 0; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--panel); color: var(--text);
+}
+#switcher[open] { display: flex; flex-direction: column; }
+#switcher::backdrop { background: #0009; }
+.sw-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+#swInput {
+  flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; outline: none;
+  background: var(--bg-deep); border: 1px solid var(--border);
+}
+#swInput:focus { border-color: var(--accent-border); }
+.sw-list { flex: 1; overflow: auto; padding: 6px; min-height: 90px; }
+.sw-group {
+  padding: 9px 10px 4px; font-size: 9.5px; font-weight: 700;
+  letter-spacing: .12em; text-transform: uppercase; color: var(--faint);
+}
+.sw-row { display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 10px; border-radius: 6px; text-align: left; }
+.sw-row:hover, .sw-row.active { background: var(--surface-2); }
+.sw-row.active { outline: 1px solid var(--accent-border); }
+.sw-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.sw-name mark { background: color-mix(in srgb, var(--accent) 50%, transparent); color: var(--bright); border-radius: 2px; padding: 0 1px; }
+.sw-meta { flex: none; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 10.5px; }
+.sw-row .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted); }
+.sw-row .dot-html { background: var(--c-html); }
+.sw-row .dot-diagram { background: var(--c-diagram); }
+.sw-row .dot-note { background: var(--c-note); }
+.sw-row .dot-card { background: var(--c-card); }
+.sw-row .dot-group { background: var(--c-group); }
+.sw-row .mode { flex: none; width: 12px; text-align: center; color: var(--accent-soft); font-size: 11px; }
+.sw-empty { padding: 26px 14px; text-align: center; color: var(--faint); font-size: 12px; }
+.sw-foot {
+  display: flex; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; border-top: 1px solid var(--border); color: var(--faint); font-size: 10.5px;
+}
+
+/* ---- minimap (board & diagram modes) ---- */
+#minimap {
+  position: fixed; right: 12px; bottom: 12px; z-index: 17;
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  user-select: none;
+}
+#minimap[hidden] { display: none; }
+body.has-inspector #minimap { right: 394px; }
+.mm-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 3px 8px; border-bottom: 1px solid var(--border);
+  font-size: 9.5px; font-weight: 700; letter-spacing: .12em; color: var(--faint); cursor: pointer;
+}
+.mm-head:hover { color: var(--muted); }
+#minimapSvg { display: block; width: 200px; height: 128px; cursor: crosshair; touch-action: none; }
+#minimap.collapsed #minimapSvg { display: none; }
+#minimap.collapsed .mm-head { border-bottom: 0; }
+#minimap.collapsed .mm-toggle { transform: rotate(180deg); }
+.mm-node { fill: var(--muted); opacity: .6; cursor: pointer; }
+.mm-node:hover { opacity: 1; }
+.mm-html { fill: var(--c-html); }
+.mm-diagram { fill: var(--c-diagram); }
+.mm-note { fill: var(--c-note); }
+.mm-card { fill: var(--c-card); }
+.mm-group { fill: color-mix(in srgb, var(--c-group) 10%, transparent); stroke: var(--c-group); stroke-width: 1; stroke-dasharray: 3 2; opacity: .8; }
+.mm-node.focused, .mm-node.selected { stroke: var(--accent-soft); stroke-width: 1.5; opacity: 1; }
+.mm-view { fill: color-mix(in srgb, var(--accent) 12%, transparent); stroke: var(--accent-soft); stroke-width: 1; pointer-events: none; }
+/* toasts sit above the minimap instead of on top of it */
+body:not(.mode-ui) #minimap:not(.collapsed) ~ #toasts { bottom: 186px; }
+body.has-inspector #toasts { right: 394px; }
+body.has-inspector #hint { left: calc(50% - 197px); }
 
 /* ---- canvas ---- */
 #viewport {
@@ -369,6 +577,15 @@ body.mode-diagram .node-card .head .nid { display: none; }
 .body { flex: 1; min-height: 0; position: relative; overflow: auto; }
 .body iframe { display: block; width: 100%; height: 100%; border: 0; background: #fff; }
 body.busy iframe { pointer-events: none; }
+/* On the infinite canvas a finger always pans or pinches: board content must not take the gesture
+   (its scroll area would), and an app only takes touches once its board is focused (board mode: tap
+   it) or selected (diagram mode). */
+body:not(.mode-ui) #world .node .body { touch-action: none; }
+@media (pointer: coarse) {
+  body.mode-board #world .node:not(.focused) iframe,
+  body.mode-diagram #world .node:not(.selected) iframe,
+  body.mode-uml #world .node:not(.selected) iframe { pointer-events: none; }
+}
 body.busy { user-select: none; }
 
 .node-diagram .body { padding: 16px; display: flex; align-items: center; justify-content: center; }
@@ -525,7 +742,7 @@ body.mode-ui #navdock { bottom: 12px; }
   overflow: hidden;
   transition: border-color .14s;
 }
-.dock-pane.focused { border-color: var(--border-2); }
+.dock-pane.focused { border-color: var(--accent-soft); }
 .dock-pane.maximized { border-color: var(--accent-border); }
 .dock-pane.flash { animation: dockFlash 1.4s ease-out; }
 @keyframes dockFlash {
@@ -776,9 +993,30 @@ body.mode-ui .node-card .body { padding: 14px; overflow: auto; }
 .dock-shelf-pill .dot-card { background: var(--c-card); }
 .dock-shelf-pill .pname { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
+.mode-switch .mi { display: none; }
+#toolbarMore { display: none; }
+
 @media (max-width: 720px) {
-  #toolbar { flex-wrap: wrap; left: 16px; right: 16px; }
+  #toolbar { flex-wrap: wrap; left: 8px; right: 8px; top: 8px; gap: 6px; }
+  .group { padding: 3px; border-radius: 9px; }
+  #toolbar button, #toolbar select { padding: 5px 7px; }
+  #canvasSel { max-width: 140px; }
+  #toolbar .group { flex-wrap: wrap; max-width: 100%; }
+  /* Modes as icons; the word is in the tooltip and aria-label. */
+  .mode-switch .mi { display: inline; }
+  .mode-switch .ml { display: none; }
+  .mode-switch button { min-width: 32px; }
+  /* Folded: the canvas picker, the modes, the live dot and ⋯. Unfolded (⋯): everything, wrapping. */
+  #toolbarMore { display: inline-block; font-weight: 700; }
+  body.toolbar-open #toolbarMore { background: var(--accent); color: var(--accent-fg); }
+  .status-word { display: none; }
+  .status { padding: 0 4px 0 6px; }
+  body:not(.toolbar-open) #toolbar > .group:not(#canvasGroup):not(.mode-switch):not(#statusGroup) { display: none; }
+  body:not(.toolbar-open) #canvasGroup > :not(#canvasSel) { display: none; }
+  #statusGroup { margin-left: auto; }
   .brand, #hint { display: none; }
   #navdock { left: 12px; right: 12px; bottom: 12px; }
   .related-pills { max-width: none; flex: 1; }
 }
+/* The toolbar is wide: drop the brand first, then let it wrap onto a second row. */
+@media (max-width: 1520px) { .brand, .status-word { display: none; } }

@@ -13,6 +13,8 @@ export interface CaptureOptions {
   preferOpenTab?: boolean;
   /** Optional explicit CDP URL (overrides CANVAS_CDP_URL / default ports). */
   cdpUrl?: string;
+  /** Frame this world-space box of the canvas (annotation screenshots) instead of fitting everything. Always headless. */
+  box?: { x: number; y: number; w: number; h: number };
 }
 
 export interface CaptureResult {
@@ -181,12 +183,15 @@ async function captureHeadless(opts: CaptureOptions): Promise<CaptureResult> {
     const context = await browser.newContext({ viewport: { width, height } });
     const page = await context.newPage();
 
-    // When a specific node is requested, focus it via hash; otherwise open canvas and fit all
-    const url = `${opts.baseUrl}/?canvas=${encodeURIComponent(canvasId)}${opts.nodeId ? `#node=${encodeURIComponent(opts.nodeId)}` : ""}`;
+    // When a specific node is requested, focus it via hash; a box frames that area; otherwise open canvas and fit all
+    const hash = opts.box
+      ? `#box=${[opts.box.x, opts.box.y, opts.box.w, opts.box.h].map((n) => Math.round(n)).join(",")}`
+      : opts.nodeId ? `#node=${encodeURIComponent(opts.nodeId)}` : "";
+    const url = `${opts.baseUrl}/?canvas=${encodeURIComponent(canvasId)}${hash}`;
     await page.goto(url, { waitUntil: "networkidle", timeout: 20000 });
     await waitForCanvasSettled(page, opts.nodeId);
 
-    if (!opts.nodeId) {
+    if (!opts.nodeId && !opts.box) {
       await page.keyboard.press("f").catch(() => {});
       await page.waitForTimeout(450);
     }
@@ -217,7 +222,7 @@ async function captureHeadless(opts: CaptureOptions): Promise<CaptureResult> {
 }
 
 export async function captureScreenshot(opts: CaptureOptions): Promise<CaptureResult> {
-  const preferOpen = opts.preferOpenTab !== false;
+  const preferOpen = opts.preferOpenTab !== false && !opts.box; // a framed box needs the deterministic headless view
   if (preferOpen) {
     const live = await captureFromOpenTab(opts);
     if (live) return live;
