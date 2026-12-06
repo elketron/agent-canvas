@@ -74,8 +74,8 @@ export interface Annotation {
 export interface AnnotationBatch { id: string; annotationIds: string[]; message: string; at: string }
 
 // ---- UML model: classes, relations, state machines and interaction sequences (mode="uml") ----
-export interface UmlParam { name: string; type: string }
-export interface UmlAttribute { name: string; type: string; visibility: string; isStatic: boolean }
+export interface UmlParam { name: string; type: string; optional?: boolean }
+export interface UmlAttribute { name: string; type: string; visibility: string; isStatic: boolean; optional?: boolean }
 export interface UmlOperation { name: string; params: UmlParam[]; returns: string; visibility: string; isAbstract: boolean; isStatic: boolean }
 export interface UmlClass {
   id: string;
@@ -1090,37 +1090,76 @@ const UML_FRAGMENTS = ["alt", "loop", "opt", "par"];
 export const EMPTY_UML: UmlModel = { classes: [], relations: [], states: [], transitions: [], sequences: [] };
 
 /** "name: type", "+ name: type", "static name: type" or { name, type, visibility, static } */
-function parseAttribute(raw: unknown): UmlAttribute | null {
+const IDENT = /^([A-Za-z_$][\w$]*)\s*(\?)?$/;
+
+/** Split at commas that are not inside <…>, (…), […] or {…} — so "m: Map<string, number>" stays whole. */
+function splitTopLevel(text: string): string[] {
+  const out: string[] = [];
+  let depth = 0, cur = "";
+  for (const ch of text) {
+    if ("<([{".includes(ch)) depth++;
+    else if (">)]}".includes(ch)) depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur);
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * "+ id: string", "- static count: number", "name?: string" (optional), "x, y: number" (several at once),
+ * or { name, type, visibility, static, optional }. Returns null when the line can't be read.
+ */
+function parseAttribute(raw: unknown): UmlAttribute[] | null {
   if (typeof raw === "string") {
-    const m = /^\s*([+\-#~])?\s*((?:static\s+)?)([A-Za-z_$][\w$]*)\s*(?::\s*(.+))?$/.exec(raw);
+    const m = /^\s*([+\-#~])?\s*(static\s+)?([^:]+?)\s*(?::\s*(.+))?$/.exec(raw);
     if (!m) return null;
-    return { name: m[3], type: (m[4] ?? "any").trim(), visibility: m[1] ?? "+", isStatic: Boolean(m[2]) };
+    const names = splitTopLevel(m[3]).map((n) => IDENT.exec(n));
+    if (!names.length || names.some((n) => !n)) return null;
+    const type = (m[4] ?? "any").trim();
+    return names.map((n) => ({
+      name: n![1], type, visibility: m[1] ?? "+", isStatic: Boolean(m[2]),
+      ...(n![2] ? { optional: true } : {}),
+    }));
   }
   if (raw && typeof raw === "object") {
     const o = raw as any;
     const name = optStr(o.name);
     if (!name) return null;
-    return { name, type: optStr(o.type) ?? "any", visibility: optStr(o.visibility) ?? "+", isStatic: Boolean(o.static) };
+    return [{
+      name, type: optStr(o.type) ?? "any", visibility: optStr(o.visibility) ?? "+", isStatic: Boolean(o.static ?? o.isStatic),
+      ...(o.optional ? { optional: true } : {}),
+    }];
   }
   return null;
 }
 
-/** "place(item: Item, qty: number): Order", "+ place(): void", "abstract run()" or { name, params, returns, visibility, abstract, static } */
+function parseParam(p: unknown): UmlParam | null {
+  if (typeof p === "string") {
+    const cut = p.indexOf(":");
+    const n = IDENT.exec((cut < 0 ? p : p.slice(0, cut)).trim());
+    if (!n) return null;
+    return { name: n[1], type: cut < 0 ? "any" : p.slice(cut + 1).trim() || "any", ...(n[2] ? { optional: true } : {}) };
+  }
+  const o = (p ?? {}) as any;
+  const name = optStr(o.name);
+  return name ? { name, type: optStr(o.type) ?? "any", ...(o.optional ? { optional: true } : {}) } : null;
+}
+
+/** "place(item: Item, qty?: number): Order", "+ place(): void", "abstract run()" or { name, params, returns, visibility, abstract, static } */
 function parseOperation(raw: unknown): UmlOperation | null {
-  const params = (list: unknown): UmlParam[] => (Array.isArray(list) ? list : []).map((p) => {
-    if (typeof p === "string") {
-      const [n, t] = p.split(":");
-      return { name: (n ?? "").trim(), type: (t ?? "any").trim() };
-    }
-    const o = (p ?? {}) as any;
-    return { name: optStr(o.name) ?? "", type: optStr(o.type) ?? "any" };
-  }).filter((p) => p.name);
+  const params = (list: unknown[]): UmlParam[] | null => {
+    const out = list.map(parseParam);
+    return out.some((x) => !x) ? null : (out as UmlParam[]);
+  };
   if (typeof raw === "string") {
     const head = raw.slice(0, Math.max(0, raw.indexOf("(")));
-    const m = /^\s*([+\-#~])?\s*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*(.+))?$/.exec(raw.replace(/\b(static|abstract)\b/g, "").replace(/^\s+/, ""));
+    const m = /^\s*([+\-#~])?\s*([A-Za-z_$][\w$]*)\s*\((.*)\)\s*(?::\s*(.+))?$/.exec(raw.replace(/\b(static|abstract)\b/g, "").replace(/^\s+/, ""));
     if (!m) return null;
+    const ps = params(splitTopLevel(m[3]));
+    if (!ps) return null;
     return {
-      name: m[2], params: params(m[3].split(",").map((s) => s.trim()).filter(Boolean)), returns: (m[4] ?? "void").trim(),
+      name: m[2], params: ps, returns: (m[4] ?? "void").trim(),
       visibility: m[1] ?? "+", isAbstract: /\babstract\b/.test(head), isStatic: /\bstatic\b/.test(head),
     };
   }
@@ -1128,12 +1167,23 @@ function parseOperation(raw: unknown): UmlOperation | null {
     const o = raw as any;
     const name = optStr(o.name);
     if (!name) return null;
+    const ps = params(Array.isArray(o.params) ? o.params : []);
+    if (!ps) return null;
     return {
-      name, params: params(o.params), returns: optStr(o.returns ?? o.return) ?? "void",
-      visibility: optStr(o.visibility) ?? "+", isAbstract: Boolean(o.abstract), isStatic: Boolean(o.static),
+      name, params: ps, returns: optStr(o.returns ?? o.return) ?? "void",
+      visibility: optStr(o.visibility) ?? "+", isAbstract: Boolean(o.abstract ?? o.isAbstract), isStatic: Boolean(o.static ?? o.isStatic),
     };
   }
   return null;
+}
+
+/** Parse attribute and operation lists, keeping the lines that could not be read so the caller can say so. */
+function parseMembers(attrs: unknown[], ops: unknown[]) {
+  const rejected: string[] = [];
+  const show = (x: unknown) => (typeof x === "string" ? x : JSON.stringify(x));
+  const attributes = attrs.flatMap((a) => parseAttribute(a) ?? (rejected.push(show(a)), []));
+  const operations = ops.flatMap((o) => { const op = parseOperation(o); if (!op) rejected.push(show(o)); return op ? [op] : []; });
+  return { attributes, operations, rejected };
 }
 
 function cleanUml(raw: unknown): UmlModel {
@@ -1146,8 +1196,8 @@ function cleanUml(raw: unknown): UmlModel {
       kind: c.kind === "interface" || c.kind === "enum" ? c.kind : "class",
       name: String(c.name),
       ...(optStr(c.stereotype) ? { stereotype: optStr(c.stereotype) } : {}),
-      attributes: (Array.isArray(c.attributes) ? c.attributes : []).map(parseAttribute).filter((a): a is UmlAttribute => Boolean(a)),
-      operations: (Array.isArray(c.operations) ? c.operations : []).map(parseOperation).filter((o): o is UmlOperation => Boolean(o)),
+      ...(({ attributes, operations }) => ({ attributes, operations }))(
+        parseMembers(Array.isArray(c.attributes) ? c.attributes : [], Array.isArray(c.operations) ? c.operations : [])),
       values: (Array.isArray(c.values) ? c.values : []).map(String),
       x: num(c.x) ?? 0, y: num(c.y) ?? 0,
     });
@@ -1239,19 +1289,23 @@ const findSequence = (m: UmlModel, ref: unknown) => {
 };
 
 /** Create a class, or replace the one with the same name. Attributes/operations are strings or objects. */
-export function umlDefineClass(canvasId: string, input: any): { canvas: Canvas; cls: UmlClass; created: boolean } {
+export function umlDefineClass(canvasId: string, input: any): { canvas: Canvas; cls: UmlClass; created: boolean; rejected: string[] } {
   const c = getCanvas(canvasId);
   const m = umlOf(c);
   const name = optStr(input?.name);
   if (!name) throw new HttpError(400, "name is required");
   const existing = m.classes.find((x) => x.id === input.id || x.name.toLowerCase() === name.toLowerCase());
+  const members = parseMembers(
+    Array.isArray(input.attributes) ? input.attributes : existing?.attributes ?? [],
+    Array.isArray(input.operations) ? input.operations : existing?.operations ?? [],
+  );
   const cls: UmlClass = {
     id: existing?.id ?? `c-${shortId()}`,
     kind: input.kind === "interface" || input.kind === "enum" ? input.kind : existing?.kind ?? "class",
     name,
     ...(optStr(input.stereotype) ? { stereotype: optStr(input.stereotype) } : {}),
-    attributes: (Array.isArray(input.attributes) ? input.attributes : existing?.attributes ?? []).map(parseAttribute).filter((a): a is UmlAttribute => Boolean(a)),
-    operations: (Array.isArray(input.operations) ? input.operations : existing?.operations ?? []).map(parseOperation).filter((o): o is UmlOperation => Boolean(o)),
+    attributes: members.attributes,
+    operations: members.operations,
     values: (Array.isArray(input.values) ? input.values : existing?.values ?? []).map(String),
     x: num(input.x) ?? existing?.x ?? 0,
     y: num(input.y) ?? existing?.y ?? 0,
@@ -1265,7 +1319,7 @@ export function umlDefineClass(canvasId: string, input: any): { canvas: Canvas; 
     m.classes.push(cls);
   }
   save(c);
-  return { canvas: c, cls, created: !existing };
+  return { canvas: c, cls, created: !existing, rejected: members.rejected };
 }
 
 /** Remove a class together with its relations and the state machine that belongs to it. */
@@ -1290,7 +1344,6 @@ export function umlRelate(canvasId: string, input: any): { canvas: Canvas; relat
   const kind: UmlRelationKind = UML_RELATIONS.includes(input?.kind) ? input.kind : "association";
   const from = findClass(m, input?.from), to = findClass(m, input?.to);
   if (!from || !to) throw new HttpError(400, `unknown class "${!from ? input?.from : input?.to}"`);
-  if (from === to) throw new HttpError(400, "a class cannot relate to itself");
   const dup = m.relations.find((r) => r.from === from.id && r.to === to.id && r.kind === kind);
   const relation: UmlRelation = {
     id: dup?.id ?? `r-${shortId()}`, kind, from: from.id, to: to.id,
@@ -1430,7 +1483,69 @@ export function umlAddFragment(canvasId: string, seqRef: string, input: any): { 
 }
 
 /** Move class or state boxes (the user's drag on the diagram). */
-export function umlMove(canvasId: string, moves: Array<{ kind: string; id: string; x: number; y: number }>): Canvas {
+export const UML_REMOVABLE = ["class", "relation", "state", "transition", "sequence", "message", "fragment"] as const;
+export type UmlRemovable = (typeof UML_REMOVABLE)[number];
+
+/**
+ * Remove one element of a UML model, and what can't exist without it: a class takes its relations and state
+ * machine, a state its transitions, a sequence its messages. Removing a message keeps the fragments around
+ * it pointing at the same messages. Classes, states and sequences can be named; the rest go by id.
+ */
+export function umlRemove(canvasId: string, kind: string, ref: string): { canvas: Canvas; removed: string } {
+  if (!UML_REMOVABLE.includes(kind as UmlRemovable)) {
+    throw new HttpError(400, `kind must be one of ${UML_REMOVABLE.join(", ")}`);
+  }
+  if (kind === "class") {
+    const { canvas, removed } = umlRemoveClass(canvasId, ref);
+    return { canvas, removed: `class "${removed.name}"` };
+  }
+  const c = getCanvas(canvasId);
+  const m = umlOf(c);
+  const notFound = () => new HttpError(404, `${kind} "${ref}" not found`);
+  let removed: string;
+  if (kind === "relation") {
+    const r = m.relations.find((x) => x.id === ref);
+    if (!r) throw notFound();
+    m.relations = m.relations.filter((x) => x !== r);
+    removed = `${r.kind} ${r.id}`;
+  } else if (kind === "state") {
+    const st = findState(m, ref);
+    if (!st) throw notFound();
+    m.states = m.states.filter((x) => x !== st);
+    const before = m.transitions.length;
+    m.transitions = m.transitions.filter((t) => t.from !== st.id && t.to !== st.id);
+    removed = `state "${st.name}"${before - m.transitions.length ? ` and ${before - m.transitions.length} transition(s)` : ""}`;
+  } else if (kind === "transition") {
+    const t = m.transitions.find((x) => x.id === ref);
+    if (!t) throw notFound();
+    m.transitions = m.transitions.filter((x) => x !== t);
+    removed = `transition ${t.id}${t.event ? ` (${t.event})` : ""}`;
+  } else if (kind === "sequence") {
+    const q = findSequence(m, ref);
+    if (!q) throw notFound();
+    m.sequences = m.sequences.filter((x) => x !== q);
+    removed = `sequence "${q.name}"`;
+  } else if (kind === "message") {
+    const q = m.sequences.find((x) => x.messages.some((msg) => msg.id === ref));
+    if (!q) throw notFound();
+    const i = q.messages.findIndex((msg) => msg.id === ref);
+    const [msg] = q.messages.splice(i, 1);
+    q.fragments = q.fragments
+      .map((f) => ({ ...f, from: f.from > i ? f.from - 1 : f.from, to: f.to >= i ? f.to - 1 : f.to }))
+      .filter((f) => f.to >= f.from && f.from < q.messages.length);
+    removed = `message "${msg.name}" of "${q.name}"`;
+  } else {
+    const q = m.sequences.find((x) => x.fragments.some((f) => f.id === ref));
+    if (!q) throw notFound();
+    const f = q.fragments.find((x) => x.id === ref)!;
+    q.fragments = q.fragments.filter((x) => x !== f);
+    removed = `${f.kind} fragment of "${q.name}"`;
+  }
+  save(c);
+  return { canvas: c, removed };
+}
+
+export function umlMove(canvasId: string, moves:Array<{ kind: string; id: string; x: number; y: number }>): Canvas {
   const c = getCanvas(canvasId);
   const m = umlOf(c);
   for (const mv of Array.isArray(moves) ? moves : []) {

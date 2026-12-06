@@ -37,7 +37,8 @@ function machines(m: UmlModel): Array<{ base: string; states: UmlState[] }> {
 
 // ---- TypeScript ------------------------------------------------------------------
 const tsVis = (v: string) => (v === "-" ? "private " : v === "#" ? "protected " : "");
-const tsParams = (o: UmlOperation) => o.params.map((p) => `${p.name}: ${p.type}`).join(", ");
+const tsParams = (o: UmlOperation) => o.params.map((p) => `${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ");
+const opt = (a: { optional?: boolean }) => (a.optional ? "?" : "");
 
 function typescript(m: UmlModel): string {
   const ids = byId(m);
@@ -66,7 +67,7 @@ function typescript(m: UmlModel): string {
     const fields = ownedFields(c, m);
     if (c.kind === "interface") {
       out.push(`export interface ${c.name}${parents.length ? ` extends ${parents.join(", ")}` : ""} {`);
-      for (const a of c.attributes) out.push(`  ${a.name}: ${a.type};`);
+      for (const a of c.attributes) out.push(`  ${a.name}${opt(a)}: ${a.type};`);
       for (const f of fields) out.push(`  ${f.name}: ${f.type};${f.comment ? ` // ${f.comment}` : ""}`);
       for (const o of c.operations) out.push(`  ${o.name}(${tsParams(o)}): ${o.returns};`);
       out.push("}", "");
@@ -75,7 +76,7 @@ function typescript(m: UmlModel): string {
     const abstract = c.stereotype === "abstract" ? "abstract " : "";
     const heritage = [parents.length ? `extends ${parents[0]}` : "", ifaces.length ? `implements ${ifaces.join(", ")}` : ""].filter(Boolean).join(" ");
     out.push(`export ${abstract}class ${c.name}${heritage ? ` ${heritage}` : ""} {`);
-    for (const a of c.attributes) out.push(`  ${tsVis(a.visibility)}${a.isStatic ? "static " : ""}${a.name}: ${a.type};`);
+    for (const a of c.attributes) out.push(`  ${tsVis(a.visibility)}${a.isStatic ? "static " : ""}${a.name}${opt(a)}: ${a.type};`);
     for (const f of fields) out.push(`  ${f.name}: ${f.type};${f.comment ? ` // ${f.comment}` : ""}`);
     if (c.attributes.length || fields.length) out.push("");
     for (const o of c.operations) {
@@ -148,13 +149,23 @@ function python(m: UmlModel): string {
     const bases = [...parents, ...ifaces];
     out.push("@dataclass", `class ${c.name}${bases.length ? `(${bases.join(", ")})` : ""}:`);
     const fields = ownedFields(c, m);
-    const lines: string[] = [];
-    for (const a of c.attributes) lines.push(`    ${pyVis(a.visibility)}${a.name}: ${pyType(a.type)}`);
-    for (const f of fields) lines.push(`    ${f.name}: ${pyType(f.type)}${f.type.endsWith("[]") ? " = field(default_factory=list)" : ""}${f.comment ? `  # ${f.comment}` : ""}`);
+    // A dataclass wants every field without a default before the first one with a default.
+    const required: string[] = [], defaulted: string[] = [];
+    for (const a of c.attributes) {
+      if (a.optional) defaulted.push(`    ${pyVis(a.visibility)}${a.name}: Optional[${pyType(a.type)}] = None`);
+      else required.push(`    ${pyVis(a.visibility)}${a.name}: ${pyType(a.type)}`);
+    }
+    for (const f of fields) {
+      const line = `    ${f.name}: ${pyType(f.type)}`;
+      const note = f.comment ? `  # ${f.comment}` : "";
+      if (f.type.endsWith("[]")) defaulted.push(`${line} = field(default_factory=list)${note}`);
+      else required.push(`${line}${note}`);
+    }
+    const lines = [...required, ...defaulted];
     if (!lines.length && !c.operations.length) lines.push("    pass");
     out.push(...lines);
     for (const o of c.operations) {
-      const params = o.params.map((p) => `${p.name}: ${pyType(p.type)}`).join(", ");
+      const params = o.params.map((p) => (p.optional ? `${p.name}: Optional[${pyType(p.type)}] = None` : `${p.name}: ${pyType(p.type)}`)).join(", ");
       out.push("", `    def ${o.name}(self${params ? `, ${params}` : ""}) -> ${pyType(o.returns)}:`, `        raise NotImplementedError`);
     }
     out.push("", "");

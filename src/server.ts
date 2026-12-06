@@ -443,16 +443,23 @@ async function route(req: Request): Promise<Response> {
         const lang = url.searchParams.get("lang") === "python" ? "python" : "typescript";
         return json({ language: lang, code: generateCode(store.getUml(cid), lang) });
       }
+      // DELETE /uml/{states|transitions|sequences|messages|fragments}/:id — remove one element (and what depends on it)
+      const KINDS: Record<string, string> = { states: "state", transitions: "transition", sequences: "sequence", messages: "message", fragments: "fragment" };
+      if (p.length === 6 && m === "DELETE" && KINDS[p[4]]) {
+        const { removed } = store.umlRemove(cid, KINDS[p[4]], p[5]);
+        touched();
+        return json({ ok: true, removed });
+      }
       if (p[4] === "classes") {
         if (p.length === 5 && m === "POST") {
-          const { cls, created } = store.umlDefineClass(cid, await body(req));
+          const { cls, created, rejected } = store.umlDefineClass(cid, await body(req));
           touched();
-          return json({ ...cls, created }, created ? 201 : 200);
+          return json({ ...cls, created, rejected }, created ? 201 : 200);
         }
         if (p.length === 6 && m === "DELETE") {
-          const { removed } = store.umlRemoveClass(cid, p[5]);
+          const { removed } = store.umlRemove(cid, "class", p[5]);
           touched();
-          return json({ ok: true, id: removed.id });
+          return json({ ok: true, removed });
         }
       }
       if (p[4] === "relations") {
@@ -462,9 +469,9 @@ async function route(req: Request): Promise<Response> {
           return json({ ...relation, created }, created ? 201 : 200);
         }
         if (p.length === 6 && m === "DELETE") {
-          store.umlUnrelate(cid, p[5]);
+          const { removed } = store.umlRemove(cid, "relation", p[5]);
           touched();
-          return json({ ok: true });
+          return json({ ok: true, removed });
         }
       }
       if (p[4] === "states" && p.length === 5 && m === "POST") {

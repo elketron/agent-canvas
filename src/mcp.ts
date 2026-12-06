@@ -722,7 +722,9 @@ const tools: Tool[] = [
     name: "uml_class",
     description:
       "Define a class, interface or enum on a UML canvas (create_canvas with mode='uml'). Calling it again with the same name replaces the definition. " +
-      "Attributes are strings like '+ id: string' or 'items: OrderItem[]'; operations like 'place(item: Item, qty: number): Order' or 'abstract run()'. " +
+      "Attributes are strings like '+ id: string', 'items: OrderItem[]', 'note?: string' (optional) or 'x, y: number' (several at once); " +
+      "operations like 'place(item: Item, qty?: number): Order' or 'abstract run()'. Names are plain identifiers (no dots). " +
+      "Lines that can't be read are left out and listed in the reply. " +
       "Pass x/y to place the box, or leave them out to auto-place it in the next grid cell.",
     inputSchema: {
       type: "object",
@@ -741,7 +743,11 @@ const tools: Tool[] = [
     },
     run: async (a) => {
       const c = await api("POST", `/api/canvases/${encodeURIComponent(await resolveCanvas(a))}/uml/classes`, a);
-      return `${c.created ? "Created" : "Updated"} ${c.kind} "${c.name}" (id=${c.id}) at (${c.x}, ${c.y}): ${c.attributes.length} attribute(s), ${c.operations.length} operation(s)${c.values.length ? `, ${c.values.length} enum value(s)` : ""}.`;
+      const rejected: string[] = Array.isArray(c.rejected) ? c.rejected : [];
+      return `${c.created ? "Created" : "Updated"} ${c.kind} "${c.name}" (id=${c.id}) at (${c.x}, ${c.y}): ${c.attributes.length} attribute(s), ${c.operations.length} operation(s)${c.values.length ? `, ${c.values.length} enum value(s)` : ""}.` +
+        (rejected.length
+          ? `\nLeft out ${rejected.length} line(s) that could not be read — fix and call uml_class again:\n${rejected.map((r) => `- ${r}`).join("\n")}`
+          : "");
     },
   },
   {
@@ -749,7 +755,8 @@ const tools: Tool[] = [
     description:
       "Relate two classes on a UML canvas (by name or id). kind: association (default) | inheritance (from extends to) | " +
       "realization (from implements to) | composition (from owns to) | aggregation (from has to) | dependency (from uses to). " +
-      "Multiplicities are UML strings: '1', '0..1', '0..*', '1..*'. Re-relating the same pair with the same kind updates it.",
+      "Multiplicities are UML strings: '1', '0..1', '0..*', '1..*'. Re-relating the same pair with the same kind updates it. " +
+      "from and to may be the same class (a recursive structure, e.g. a tree node's children); it is drawn as a loop.",
     inputSchema: {
       type: "object",
       properties: {
@@ -768,6 +775,29 @@ const tools: Tool[] = [
     run: async (a) => {
       const r = await api("POST", `/api/canvases/${encodeURIComponent(await resolveCanvas(a))}/uml/relations`, a);
       return `${r.created ? "Created" : "Updated"} ${r.kind} ${a.from} → ${a.to} (id=${r.id}).`;
+    },
+  },
+  {
+    name: "uml_remove",
+    description:
+      "Remove one element of a UML model: a class (with its relations and state machine), a relation, a state (with its " +
+      "transitions), a transition, a sequence, a message (fragments around it keep covering the same messages) or a fragment. " +
+      "Classes, states and sequences can be given by name; the others by id (see get_uml).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...canvasProp,
+        kind: { type: "string", enum: ["class", "relation", "state", "transition", "sequence", "message", "fragment"] },
+        id: { type: "string", description: "Id, or the name of a class, state or sequence." },
+      },
+      required: ["kind", "id"],
+    },
+    run: async (a) => {
+      const canvas = encodeURIComponent(await resolveCanvas(a));
+      const path = { class: "classes", relation: "relations", state: "states", transition: "transitions", sequence: "sequences", message: "messages", fragment: "fragments" }[a.kind as string];
+      if (!path) throw new Error("kind must be class, relation, state, transition, sequence, message or fragment");
+      const r = await api("DELETE", `/api/canvases/${canvas}/uml/${path}/${encodeURIComponent(a.id)}`);
+      return `Removed ${r.removed ?? `${a.kind} ${a.id}`}.`;
     },
   },
   {
@@ -1030,7 +1060,7 @@ Use it whenever a picture or live control beats prose:
 - Interactive click-through diagrams (repo maps, system architectures): create_canvas with mode="diagram", add connected nodes via create_card + connect, wrap related nodes into collapsible subgraphs with create_group(children=[...]), link deeper drill-down canvases via sub_canvas_id, and optionally attach guided walkthroughs via set_canvas_mode(flows).
 - UI mockups & workflows: mode="board" (infinite canvas) with create_html_board (rendered live in sandboxed iframes), create_diagram (Mermaid), and create_note (annotations).
 - Annotations: in Annotate mode the user pins comments and draws on the canvas, then presses "Send to agent" — you get a notice. Read the marks with get_annotations (include_image: true gives you a picture of the marked area with the marks on it), do what they ask, then call resolve_annotations with a short reply so the user sees it is done.
-- UML models (class diagrams, state machines, sequence diagrams): create_canvas with mode="uml", then uml_class, uml_relation, uml_state, uml_transition, uml_sequence, uml_message and uml_fragment build the model; read it back with get_uml and turn it into code with uml_generate_code (TypeScript or Python). The user sees the diagrams live and can drag the boxes around.
+- UML models (class diagrams, state machines, sequence diagrams): create_canvas with mode="uml", then uml_class, uml_relation, uml_state, uml_transition, uml_sequence, uml_message and uml_fragment build the model (uml_remove takes elements out); read it back with get_uml and turn it into code with uml_generate_code (TypeScript or Python). The user sees the diagrams live and can drag the boxes around.
 - Peer canvases: link_canvases relates two canvases laterally (shown in the ⧉ dock in the UI), while sub_canvas_id is for parent/child drill-down.
 - Sessions: every tool call works in the workspace of the calling session (its id comes from the host, or pass \`session\`); canvases of different sessions never mix, and the "View:" URL you get back carries ?session=<id> so the user opens the right workspace. list_canvases with all_sessions: true shows every workspace.
 - Portable snapshots: export_bundle writes a canvas and everything connected to it as one .acanvas file (a zip); import_bundle opens one as new canvases. The user has ⤓/⤒ buttons for the same thing. save_canvases_to_folder / load_canvases_from_folder still handle loose .canvas.json files.

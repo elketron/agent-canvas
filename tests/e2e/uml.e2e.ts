@@ -117,6 +117,30 @@ export async function umlSuite(browser: Browser, base: string, ids: UmlIds): Pro
   const removed = mcpText(await callMcp(base, "uml_class", { canvas: ids.canvas, name: "Customer", attributes: ["name: string", "email: string"] }));
   check("uml_class with the same name updates the class", /Updated class "Customer"/.test(removed) && (await uml()).classes.length === 5, removed);
 
+  // Optional and grouped members are kept; a line that can't be read is named in the reply, not dropped silently.
+  const partial = mcpText(await callMcp(base, "uml_class", { canvas: ids.canvas, name: "Customer", attributes: ["name: string", "nick?: string", "lat, lng: number", "addr.city: string"] }));
+  check("uml_class lists the lines it could not read", /4 attribute\(s\)/.test(partial) && /Left out 1 line/.test(partial) && /- addr\.city: string/.test(partial), partial);
+  await page.waitForTimeout(700);
+  check("an optional attribute is drawn with ?", await page.evaluate(() => /\+ nick\?: string/.test(document.querySelector("#uml")!.textContent ?? "")));
+
+  // A class can relate to itself: drawn as a loop.
+  const self = mcpText(await callMcp(base, "uml_relation", { canvas: ids.canvas, from: "Customer", to: "Customer", kind: "aggregation", name: "refers", to_mult: "0..*" }));
+  check("uml_relation accepts a class relating to itself", /Created aggregation Customer → Customer/.test(self), self);
+  await page.waitForTimeout(700);
+  const selfRel = (await uml()).relations.find((r: any) => r.from === r.to);
+  check("the self-relation is drawn as a loop with its label", await page.evaluate((id) => {
+    const g = document.querySelector(`#uml .uml-rel[data-id="${id}"]`);
+    return Boolean(g?.querySelector("path.uml-edge")) && /refers/.test(g!.textContent ?? "");
+  }, selfRel?.id));
+
+  // uml_remove takes out any element.
+  const gone = mcpText(await callMcp(base, "uml_remove", { canvas: ids.canvas, kind: "relation", id: selfRel?.id }));
+  check("uml_remove removes a relation", /Removed aggregation/.test(gone) && !(await uml()).relations.some((r: any) => r.from === r.to), gone);
+  const tId = (await uml()).transitions[0].id;
+  const goneT = mcpText(await callMcp(base, "uml_remove", { canvas: ids.canvas, kind: "transition", id: tId }));
+  check("uml_remove removes a transition", /Removed transition/.test(goneT) && (await uml()).transitions.length === 0, goneT);
+  await page.waitForTimeout(500);
+
   // ---------- minimap and fit ----------
   await page.keyboard.press("f");
   await page.waitForTimeout(500);
@@ -126,7 +150,10 @@ export async function umlSuite(browser: Browser, base: string, ids: UmlIds): Pro
   }));
   check("the minimap shows the class boxes", !mm.hidden && mm.boxes === 5, JSON.stringify(mm));
   check("everything is on screen after F", await page.evaluate(() => [...document.querySelectorAll("#uml .uml-class")]
-    .every((g) => { const r = g.getBoundingClientRect(); return r.left >= 0 && r.top >= 60 && r.right <= innerWidth && r.bottom <= innerHeight; })));
+    .every((g) => {
+      const r = g.getBoundingClientRect(), bar = document.querySelector("#umlbar")!.getBoundingClientRect().bottom;
+      return r.left >= 0 && r.top >= bar && r.right <= innerWidth && r.bottom <= innerHeight;
+    })));
 
   check("no page errors", errors().length === 0, errors().join(" | "));
   await page.close();

@@ -237,7 +237,9 @@ function visibleRect() {
   if (document.body.classList.contains("framing")) return { left: 0, top: 0, width: innerWidth, height: innerHeight };  const inspectorOpen = !$("#inspector").hidden;
   // A focused board is centred clear of the minimap, so its resize corner stays reachable.
   const rightInset = (inspectorOpen ? 390 : 0) + (state.focused && !inspectorOpen && minimapOpen() ? 224 : 0);
-  const topInset = (!$("#flowbar").hidden || !$("#breadcrumbs").hidden || !$("#annotbar").hidden || !$("#umlbar").hidden) ? barTop() + 50 : barTop() + 6;
+  // Below the toolbar and whichever bar sits under it; their real height counts, since one can wrap onto several lines.
+  const bars = ["#flowbar", "#breadcrumbs", "#annotbar", "#umlbar"].map((q) => $(q)).filter((el) => el && !el.hidden);
+  const topInset = Math.max(barTop() + 6, ...bars.map((el) => el.getBoundingClientRect().bottom + 12));
   const bottomInset = state.focused ? 96 : 56; // leave room for the focus bar
   return {
     left: 48,
@@ -1353,8 +1355,10 @@ function rootCanvasId(id, list = state.canvases) {
 const sessionQuery = () => (state.session ? `?session=${encodeURIComponent(state.session)}` : "");
 
 /** The bars that hang below the toolbar (flow, annotate, UML, breadcrumbs, inspector) follow its real height. */
+/** Just below the toolbar, measured now: --bar-top can lag behind on load, before the toolbar has settled. */
 function barTop() {
-  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--bar-top")) || 64;
+  const bar = $("#toolbar")?.getBoundingClientRect();
+  return bar?.height ? Math.round(bar.bottom + 8) : 64;
 }
 
 function syncBarTop() {
@@ -2169,8 +2173,8 @@ function currentUmlView() {
     && (v.kind === "classes" || (v.kind === "states" ? v.classId === want.classId : v.id === want.id))) ?? views[0];
 }
 
-const fmtAttr = (a) => `${a.visibility}${a.isStatic ? " static" : ""} ${a.name}: ${a.type}`;
-const fmtOp = (o) => `${o.visibility}${o.isStatic ? " static" : ""}${o.isAbstract ? " abstract" : ""} ${o.name}(${o.params.map((p) => `${p.name}: ${p.type}`).join(", ")}): ${o.returns}`;
+const fmtAttr = (a) => `${a.visibility}${a.isStatic ? " static" : ""} ${a.name}${a.optional ? "?" : ""}: ${a.type}`;
+const fmtOp = (o) => `${o.visibility}${o.isStatic ? " static" : ""}${o.isAbstract ? " abstract" : ""} ${o.name}(${o.params.map((p) => `${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ")}): ${o.returns}`;
 
 function classBox(c) {
   const attrs = c.attributes.map(fmtAttr);
@@ -2247,9 +2251,27 @@ function classSvg(c, selected) {
   return `${s}</g>`;
 }
 
+/** A class related to itself: a loop off its top-right corner, out of the top edge and back into the right edge. */
+function selfRelationSvg(r, b) {
+  const sx = b.x + b.w - 36, sy = b.y;           // leaves the top edge
+  const ex = b.x + b.w, ey = b.y + 30;            // comes back into the right edge
+  const ox = b.x + b.w + 40, oy = b.y - 40;       // the loop's far corner
+  const dashed = r.kind === "dependency" || r.kind === "realization";
+  let s = `<g class="uml-rel" data-uml="relation" data-id="${esc(r.id)}">` +
+    `<path class="uml-edge${dashed ? " dashed" : ""}" fill="none" d="M${sx} ${sy} V${oy} H${ox} V${ey} H${ex}"/>`;
+  if (r.kind === "inheritance" || r.kind === "realization") s += umlArrow({ x: ex, y: ey }, Math.PI, "hollow");
+  else if (r.kind === "dependency") s += umlArrow({ x: ex, y: ey }, Math.PI, "open");
+  if (r.kind === "composition" || r.kind === "aggregation") s += umlDiamond({ x: sx, y: sy }, -Math.PI / 2, r.kind === "composition");
+  if (r.name) s += `<text class="uml-label" x="${ox + 6}" y="${(oy + ey) / 2 + 4}" text-anchor="start">${esc(r.name)}</text>`;
+  if (r.fromMult) s += `<text class="uml-label" x="${sx - 6}" y="${sy - 22}" text-anchor="end">${esc(r.fromMult)}</text>`;
+  if (r.toMult) s += `<text class="uml-label" x="${ex + 18}" y="${ey + 16}" text-anchor="middle">${esc(r.toMult)}</text>`;
+  return `${s}</g>`;
+}
+
 function relationSvg(r, boxes) {
   const a = boxes.get(r.from), b = boxes.get(r.to);
   if (!a || !b) return "";
+  if (r.from === r.to) return selfRelationSvg(r, a);
   const pa = edgePoint(a, b), pb = edgePoint(b, a);
   const ang = Math.atan2(pb.y - pa.y, pb.x - pa.x);
   const dashed = r.kind === "dependency" || r.kind === "realization";
@@ -2269,24 +2291,48 @@ function relationSvg(r, boxes) {
 function statesSvg(m, classId) {
   const states = m.states.filter((s) => (s.classId ?? "") === classId);
   const boxes = new Map(states.map((s) => [s.id, stateBox(s)]));
+  // Transitions between the same two states (either way) get parallel lines, each with its label on its own side.
+  const pairKey = (t) => [t.from, t.to].sort().join("|");
+  const pairs = new Map();
+  for (const t of m.transitions) {
+    if (t.from === t.to || !boxes.has(t.from) || !boxes.has(t.to)) continue;
+    if (!pairs.has(pairKey(t))) pairs.set(pairKey(t), []);
+    pairs.get(pairKey(t)).push(t);
+  }
   let out = "";
   for (const t of m.transitions) {
     const a = boxes.get(t.from), b = boxes.get(t.to);
     if (!a || !b) continue;
     const label = [t.event, t.guard && `[${t.guard}]`, t.action && `/ ${t.action}`].filter(Boolean).join(" ");
-    let line, tip, ang, lx, ly;
+    let line, tip, ang, lx, ly, anchor = "middle";
     if (t.from === t.to) { // self-transition: a small loop above the state
       const cx = a.x + a.w - 30, top = a.y;
       line = `<path class="uml-edge" d="M${cx - 14} ${top} v-22 h28 v22"/>`;
       tip = { x: cx + 14, y: top }; ang = Math.PI / 2; lx = cx; ly = top - 28;
     } else {
-      const pa = edgePoint(a, b), pb = edgePoint(b, a);
+      const group = pairs.get(pairKey(t));
+      const n = group.length, k = group.indexOf(t);
+      let pa = edgePoint(a, b), pb = edgePoint(b, a);
       ang = Math.atan2(pb.y - pa.y, pb.x - pa.x);
+      if (n === 1) {
+        lx = (pa.x + pb.x) / 2; ly = (pa.y + pb.y) / 2 - 10;
+      } else {
+        // The normal of the pair's line taken in one fixed direction, so opposite transitions split apart.
+        const [c1, c2] = t.from < t.to ? [a, b] : [b, a];
+        const can = Math.atan2(c2.y + c2.h / 2 - c1.y - c1.h / 2, c2.x + c2.w / 2 - c1.x - c1.w / 2);
+        const nx = -Math.sin(can), ny = Math.cos(can);
+        const off = (k - (n - 1) / 2) * 24, side = off >= 0 ? 1 : -1;
+        pa = { x: pa.x + nx * off, y: pa.y + ny * off };
+        pb = { x: pb.x + nx * off, y: pb.y + ny * off };
+        const d = off + side * 12;
+        lx = (pa.x + pb.x) / 2 + nx * (d - off); ly = (pa.y + pb.y) / 2 + ny * (d - off) + (Math.abs(ny) > 0.7 && side > 0 ? 8 : 0);
+        if (Math.abs(nx) > 0.7) anchor = nx * side > 0 ? "start" : "end"; // a steep line: the label sits beside it
+      }
       line = `<line class="uml-edge" x1="${pa.x.toFixed(1)}" y1="${pa.y.toFixed(1)}" x2="${pb.x.toFixed(1)}" y2="${pb.y.toFixed(1)}"/>`;
-      tip = pb; lx = (pa.x + pb.x) / 2; ly = (pa.y + pb.y) / 2 - 10;
+      tip = pb;
     }
     out += `<g class="uml-trans" data-uml="transition" data-id="${esc(t.id)}">${line}${umlArrow(tip, ang, "open")}` +
-      (label ? `<text class="uml-label" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle">${esc(label)}</text>` : "") + `</g>`;
+      (label ? `<text class="uml-label" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}">${esc(label)}</text>` : "") + `</g>`;
   }
   for (const s of states) {
     const b = boxes.get(s.id);

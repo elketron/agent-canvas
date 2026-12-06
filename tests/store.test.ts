@@ -204,7 +204,8 @@ describe("store", () => {
     expect(comp.relation.toMult).toBe("0..*");
     expect(inh.relation.from).toBe(order.cls.id);
     expect(() => store.umlRelate(canvas.id, { from: "Order", to: "Nope" })).toThrow(/unknown class/);
-    expect(() => store.umlRelate(canvas.id, { from: "Order", to: "Order" })).toThrow(/itself/);
+    // A class may relate to itself (a recursive structure).
+    expect(store.umlRelate(canvas.id, { from: "Order", to: "Order", kind: "aggregation", to_mult: "0..*" }).relation.to).toBe(order.cls.id);
 
     store.umlAddState(canvas.id, { name: "Draft", class: "Order", initial: true, entry: "init()" });
     const placed = store.umlAddState(canvas.id, { name: "Placed", class: "Order" });
@@ -233,6 +234,62 @@ describe("store", () => {
     expect(m.states).toHaveLength(0);
     expect(m.transitions).toHaveLength(0);
     expect(m.sequences[0].lifelines[1].classId).toBeUndefined();
+  });
+
+  test("reads optional and grouped members, and reports the lines it cannot read", () => {
+    const c = store.createCanvas("UML Parse", "uml");
+    const r = store.umlDefineClass(c.id, {
+      name: "Node",
+      attributes: ["note?: string", "- x, y: number", "map: Map<string, number>", "state.get: any", "1bad: string"],
+      operations: ["resize(w: number, h?: number): void", "pairs(m: Map<string, number>): void", "state.get()", "f(a.b: x)"],
+    });
+    expect(r.cls.attributes).toEqual([
+      { name: "note", type: "string", visibility: "+", isStatic: false, optional: true },
+      { name: "x", type: "number", visibility: "-", isStatic: false },
+      { name: "y", type: "number", visibility: "-", isStatic: false },
+      { name: "map", type: "Map<string, number>", visibility: "+", isStatic: false },
+    ]);
+    expect(r.cls.operations[0].params).toEqual([{ name: "w", type: "number" }, { name: "h", type: "number", optional: true }]);
+    expect(r.cls.operations[1].params).toEqual([{ name: "m", type: "Map<string, number>" }]);
+    expect(r.rejected).toEqual(["state.get: any", "1bad: string", "state.get()", "f(a.b: x)"]);
+  });
+
+  test("removes any UML element with what depends on it", () => {
+    const c = store.createCanvas("UML Remove", "uml");
+    store.umlDefineClass(c.id, { name: "A" });
+    store.umlDefineClass(c.id, { name: "B" });
+    const rel = store.umlRelate(c.id, { from: "A", to: "B" }).relation;
+    store.umlAddState(c.id, { name: "Idle", initial: true });
+    store.umlAddState(c.id, { name: "Busy" });
+    const t1 = store.umlAddTransition(c.id, { from: "Idle", to: "Busy", event: "go" }).transition;
+    store.umlAddTransition(c.id, { from: "Busy", to: "Idle", event: "done" });
+    store.umlAddSequence(c.id, { name: "S", lifelines: ["P", "Q"] });
+    const msgs = ["m0", "m1", "m2", "m3"].map((name) => store.umlAddMessage(c.id, "S", { from: "P", to: "Q", name }).message);
+    const loop = store.umlAddFragment(c.id, "S", { kind: "loop", from: 1, to: 3 }).fragment;
+    const opt = store.umlAddFragment(c.id, "S", { kind: "opt", from: 2, to: 2 }).fragment;
+
+    store.umlRemove(c.id, "relation", rel.id);
+    store.umlRemove(c.id, "transition", t1.id);
+    let m = store.getUml(c.id);
+    expect(m.relations).toHaveLength(0);
+    expect(m.transitions.map((t) => t.event)).toEqual(["done"]);
+
+    // Removing m2 keeps the loop around m1..m3 (now m1..m3 at 1..2) and drops the opt that only held m2.
+    store.umlRemove(c.id, "message", msgs[2].id);
+    m = store.getUml(c.id);
+    expect(m.sequences[0].messages.map((x) => x.name)).toEqual(["m0", "m1", "m3"]);
+    expect(m.sequences[0].fragments).toEqual([{ ...loop, from: 1, to: 2 }]);
+    expect(opt.id).toBeTruthy();
+
+    store.umlRemove(c.id, "fragment", loop.id);
+    expect(store.getUml(c.id).sequences[0].fragments).toHaveLength(0);
+    expect(store.umlRemove(c.id, "state", "Busy").removed).toBe('state "Busy" and 1 transition(s)');
+    store.umlRemove(c.id, "sequence", "S");
+    store.umlRemove(c.id, "class", "A");
+    m = store.getUml(c.id);
+    expect([m.states.length, m.transitions.length, m.sequences.length, m.classes.length]).toEqual([1, 0, 0, 1]);
+    expect(() => store.umlRemove(c.id, "transition", "t-nope")).toThrow(/not found/);
+    expect(() => store.umlRemove(c.id, "lifeline", "P")).toThrow(/kind must be/);
   });
 
   test("carries a UML model through an import", () => {

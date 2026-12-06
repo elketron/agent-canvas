@@ -105,6 +105,7 @@ a timeline, triage checklist, notes, and status actions that emit events.
 | `get_annotations` / `resolve_annotations` | read what the user pinned and drew in Annotate mode (optionally with a picture of the marked area), and mark it done with a reply |
 | `uml_class` / `uml_relation` / `uml_state` / `uml_transition` | build the UML model of a `mode="uml"` canvas |
 | `uml_sequence` / `uml_message` / `uml_fragment` | build interaction (sequence) diagrams on it |
+| `uml_remove` | take out a class, relation, state, transition, sequence, message or fragment (with what depends on it) |
 | `get_uml` / `uml_generate_code` | read the model back; generate TypeScript or Python from it |
 | `update_node` | full replace or cheap find/replace `edits`; old content is kept as a version |
 | `get_canvas` / `get_node` | read the canvas back, including your notes and which board the user has in focus (`viewer.focusedNodeId`) |
