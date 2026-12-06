@@ -213,6 +213,58 @@ export const nodeIds = (page: Page) => page.evaluate(() => [...document.querySel
 export const mcpText = (blocks: Array<{ type: string; text?: string }>) => blocks.map((b) => b.text ?? "").join("\n");
 
 /** Call one MCP tool against a running canvas server and return its content blocks. Extra env is merged in (e.g. OPENCODE_SESSION_ID). */
+type McpContent = Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+
+/**
+ * One long-lived MCP server for several calls, as a host keeps it: calls may overlap, and each can carry
+ * the calling session in _meta["composer/session"]. close() stops the process.
+ */
+export async function mcpProcess(base: string) {
+  const proc = Bun.spawn([process.execPath, join(ROOT, "src", "mcp.ts")], {
+    cwd: ROOT, env: { ...process.env, CANVAS_URL: base }, stdin: "pipe", stdout: "pipe", stderr: "ignore",
+  });
+  const waiting = new Map<number, (msg: any) => void>();
+  let nextId = 1;
+  (async () => {
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        waiting.get(msg.id)?.(msg);
+        waiting.delete(msg.id);
+      }
+    }
+  })();
+  const request = (method: string, params: object) => {
+    const id = nextId++;
+    const answer = new Promise<any>((resolve, reject) => {
+      waiting.set(id, resolve);
+      setTimeout(() => reject(new Error(`MCP ${method} did not answer within 15s`)), 15000);
+    });
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    proc.stdin.flush();
+    return answer;
+  };
+  await request("initialize", { protocolVersion: "2025-06-18" });
+  return {
+    async call(name: string, args: Record<string, unknown>, session?: string): Promise<McpContent> {
+      const msg = await request("tools/call", { name, arguments: args, ...(session ? { _meta: { "composer/session": session } } : {}) });
+      if (msg.error) throw new Error(`${name}: ${msg.error.message}`);
+      return msg.result.content;
+    },
+    close: () => proc.kill(),
+  };
+}
+
 export async function callMcp(base: string, name: string, args: Record<string, unknown>, env: Record<string, string> = {}): Promise<Array<{ type: string; text?: string; data?: string; mimeType?: string }>> {
   const proc = Bun.spawn([process.execPath, join(ROOT, "src", "mcp.ts")], {
     cwd: ROOT,

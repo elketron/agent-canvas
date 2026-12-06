@@ -1083,13 +1083,15 @@ const send = (msg: object) => process.stdout.write(JSON.stringify({ jsonrpc: "2.
 const SESSION_META = "composer/session";
 const ENV_SESSION = (process.env.OPENCODE_SESSION_ID ?? "").trim() || undefined;
 const canvasSession = new Map<string, string>(); // canvas id -> session that last used it (for default-workspace canvases)
-const defaultIds = new Map<string, string>(); // session -> its "main" canvas id
 let lastSession: string | undefined;
-let callSession: string | undefined = ENV_SESSION; // workspace of the tool call being handled
+// The workspace of each tool call, keyed by its arguments object. Calls can run at the same time, so it is
+// fixed when the call arrives, not read from a global that the next call may already have changed.
+const callSessions = new WeakMap<object, string | undefined>();
 
 function sessionOf(a: Args): string | undefined {
   const explicit = typeof a?.session === "string" ? a.session.trim() : "";
-  return explicit || callSession;
+  if (explicit) return explicit;
+  return a && typeof a === "object" && callSessions.has(a) ? callSessions.get(a) : ENV_SESSION;
 }
 
 /** The canvas a tool acts on: the given one, else the "main" canvas of the caller's session. */
@@ -1098,30 +1100,30 @@ async function resolveCanvas(a: Args): Promise<string> {
   if (explicit) return explicit;
   const session = sessionOf(a);
   if (!session) return "main";
-  let id = defaultIds.get(session);
-  if (!id) {
-    try {
-      id = (await api("GET", `/api/canvases/default?session=${encodeURIComponent(session)}`)).id;
-    } catch {
-      return "main"; // an older canvas server without sessions: fall back to the shared main canvas
-    }
-    defaultIds.set(session, id);
+  // Asked every time (a local call): the main canvas can be deleted and made again under another id.
+  try {
+    return (await api("GET", `/api/canvases/default?session=${encodeURIComponent(session)}`)).id;
+  } catch (e: any) {
+    // An older canvas server has no such route and reads "default" as a canvas id: use the shared main canvas.
+    if (/not found/i.test(e?.message ?? "")) return "main";
+    throw e;
   }
-  return id;
 }
 
-function noteCaller(params: any) {
+/** Note the calling session, and return the call's arguments tied to it. */
+function noteCaller(params: any): Args {
   const host = params?._meta?.[SESSION_META] ?? params?._meta?.["opencode/session"];
+  let session = ENV_SESSION;
   if (typeof host === "string" && host.trim()) {
     lastSession = host.trim();
-    callSession = lastSession;
-  } else {
-    callSession = ENV_SESSION;
+    session = lastSession;
   }
-  const args = params?.arguments ?? {};
+  const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+  callSessions.set(args, session);
   for (const key of ["canvas_id", "canvas", "canvasId"]) {
     if (typeof args[key] === "string" && lastSession) canvasSession.set(args[key], lastSession);
   }
+  return args;
 }
 
 async function nodeTitle(nodeId: string): Promise<string | undefined> {
@@ -1222,11 +1224,11 @@ async function handle(msg: any) {
     case "tools/list":
       return send({ id, result: { tools: tools.map(({ run, ...t }) => t) } });
     case "tools/call": {
-      noteCaller(params);
+      const args = noteCaller(params);
       const tool = tools.find((t) => t.name === params?.name);
       if (!tool) return send({ id, error: { code: -32602, message: `unknown tool ${params?.name}` } });
       try {
-        const out = await tool.run(params.arguments ?? {});
+        const out = await tool.run(args);
         const content: ContentBlock[] = typeof out === "string" ? [{ type: "text", text: out }] : out;
         return send({ id, result: { content } });
       } catch (e: any) {
