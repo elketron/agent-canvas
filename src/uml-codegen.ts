@@ -126,7 +126,7 @@ function python(m: UmlModel): string {
     "",
     "from dataclasses import dataclass, field",
     "from enum import Enum",
-    "from typing import Any, Optional",
+    "from typing import Any, Literal, Optional",
     "",
   ];
   if (m.sequences.length) {
@@ -171,7 +171,8 @@ function python(m: UmlModel): string {
     out.push("", "");
   }
   for (const { base, states } of machines(m)) {
-    out.push(`${base}State = ${states.map((s) => JSON.stringify(s.name)).join(" | ")}`, "");
+    // Literal[...]: a bare "A" | "B" would apply | to two strings and fail when the module loads.
+    out.push(`${base}State = Literal[${states.map((s) => JSON.stringify(s.name)).join(", ")}]`, "");
     out.push(`${lowerFirst(base)}_transitions: dict[str, list[dict[str, Any]]] = {`);
     for (const s of states) {
       const list = m.transitions.filter((t) => t.from === s.id).map((t) =>

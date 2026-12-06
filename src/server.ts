@@ -116,7 +116,7 @@ function saveToFolder(folderInput: unknown, canvasIds: unknown, session?: string
   mkdirSync(folder, { recursive: true });
   const ids = Array.isArray(canvasIds) && canvasIds.length
     ? [...new Set(canvasIds.map(String))]
-    : store.listCanvases(session || "*").map((c) => c.id);
+    : store.listCanvases(session ?? "*").map((c) => c.id); // "" is the default workspace; "*" only when no session is given
   const saved: Array<{ id: string; name: string; file: string }> = [];
   for (const id of ids) {
     const canvas = store.getCanvas(id);
@@ -335,7 +335,7 @@ async function route(req: Request): Promise<Response> {
       }
     }
     // /api/canvases/default?session=… — the "main" canvas of a workspace, created on first use
-    if (p[2] === "default" && m === "GET") {
+    if (p.length === 3 && p[2] === "default" && m === "GET") {
       const session = url.searchParams.get("session") ?? undefined;
       const before = store.listCanvases("*").length;
       const c = store.defaultCanvas(session);

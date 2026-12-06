@@ -303,7 +303,8 @@ export function createCanvas(name: string, mode: CanvasMode = "board", parentCan
   const sess = optStr(session);
   const base = sess ? `${slugify(sess)}-${slugify(name)}` : slugify(name);
   let id = base;
-  for (let i = 2; canvases.has(id); i++) id = `${base}-${i}`;
+  // "default" is reserved: /api/canvases/default names a workspace's main canvas.
+  for (let i = 2; canvases.has(id) || id === "default"; i++) id = `${base}-${i}`;
   const validMode = parseMode(mode);
   const c: Canvas = {
     id,
@@ -451,6 +452,10 @@ export function importCanvasSnapshots(snapshots: Canvas[], namePrefix = "", sess
     if (seen.has(originalId)) throw new HttpError(400, `duplicate canvas id "${originalId}" in bundle`);
     seen.add(originalId);
     const baseName = optStr(data.name) ?? originalId;
+    // Check what can be refused (shared values, board states over their limits) before any canvas is made,
+    // so a refused bundle leaves nothing behind.
+    if (data.shared && typeof data.shared === "object" && !Array.isArray(data.shared)) cleanShared(Object.entries(data.shared));
+    for (const rn of data.nodes) if (rn && typeof rn === "object" && rn.state !== undefined && rn.state !== null) normaliseState(rn.state);
     return {
       originalId,
       raw: data,
@@ -1009,7 +1014,8 @@ function cleanAnnotation(raw: any, mapNodeId?: (id: string) => string | undefine
     dx: num(raw.dx) ?? 0,
     dy: num(raw.dy) ?? 0,
     points,
-    color: optStr(raw.color) ?? "#e05a5a",
+    // Only a hex or a plain colour name: the value lands in style attributes of the page.
+    color: /^(#[0-9a-f]{3,8}|[a-z]{3,20})$/i.test(optStr(raw.color) ?? "") ? optStr(raw.color)! : "#e05a5a",
     status: raw.status === "sent" || raw.status === "resolved" ? raw.status : "open",
     reply: String(raw.reply ?? "").slice(0, MAX_TEXT),
     createdAt: created,
@@ -1303,7 +1309,8 @@ export function umlDefineClass(canvasId: string, input: any): { canvas: Canvas; 
     id: existing?.id ?? `c-${shortId()}`,
     kind: input.kind === "interface" || input.kind === "enum" ? input.kind : existing?.kind ?? "class",
     name,
-    ...(optStr(input.stereotype) ? { stereotype: optStr(input.stereotype) } : {}),
+    ...((input.stereotype === undefined ? existing?.stereotype : optStr(input.stereotype))
+      ? { stereotype: input.stereotype === undefined ? existing!.stereotype : optStr(input.stereotype) } : {}),
     attributes: members.attributes,
     operations: members.operations,
     values: (Array.isArray(input.values) ? input.values : existing?.values ?? []).map(String),

@@ -58,7 +58,8 @@ describe("uml code generation", () => {
     expect(code).toContain("    def place(self, item: Item, qty: Optional[float] = None) -> Order:\n        raise NotImplementedError");
     // Fields with defaults come after the ones without, as a dataclass requires.
     expect(code).toContain("    id: str\n    _note: str\n    orderStatus: OrderStatus\n    label: Optional[str] = None\n    lines: list[OrderLine] = field(default_factory=list)");
-    expect(code).toContain('OrderState = "Draft" | "Placed"');
+    expect(code).toContain('OrderState = Literal["Draft", "Placed"]');
+    expect(code).toContain("from typing import Any, Literal, Optional");
     expect(code).toContain("order_transitions: dict[str, list[dict[str, Any]]] = {");
     expect(code).toContain('    "Draft": [{"event": "place", "to": "Placed", "guard": "valid", "action": "save()"}],');
   });

@@ -1876,7 +1876,11 @@ function activeAnnotations() {
   return (state.canvas?.annotations ?? []).filter((a) => a.status !== "resolved");
 }
 
+/** A mark's colour as it may go into a style attribute: a hex or a plain colour name, else the default red. */
+const markColor = (c) => (/^(#[0-9a-f]{3,8}|[a-z]{3,20})$/i.test(String(c ?? "")) ? c : "#e05a5a");
+
 function arrowSvg(x1, y1, x2, y2, color, cls = "") {
+  color = markColor(color);
   const len = Math.hypot(x2 - x1, y2 - y1);
   if (len < 0.5) return "";
   const k = state.view.k || 1;
@@ -1892,10 +1896,10 @@ function annotationSvg(a, cls = "") {
   if (a.kind === "stroke") {
     const pts = [];
     for (let i = 0; i + 1 < a.points.length; i += 2) pts.push(`${(o.x + a.points[i]).toFixed(1)},${(o.y + a.points[i + 1]).toFixed(1)}`);
-    return pts.length > 1 ? `<polyline class="ann-stroke${cls}" style="stroke:${a.color}" points="${pts.join(" ")}"/>` : "";
+    return pts.length > 1 ? `<polyline class="ann-stroke${cls}" style="stroke:${markColor(a.color)}" points="${pts.join(" ")}"/>` : "";
   }
   if (a.kind === "arrow") return arrowSvg(o.x, o.y, o.x + a.dx, o.y + a.dy, a.color, cls);
-  if (a.kind === "rect") return `<rect class="ann-rect${cls}" style="stroke:${a.color};fill:${a.color}" x="${o.x}" y="${o.y}" width="${a.w}" height="${a.h}" rx="3"/>`;
+  if (a.kind === "rect") return `<rect class="ann-rect${cls}" style="stroke:${markColor(a.color)};fill:${markColor(a.color)}" x="${o.x}" y="${o.y}" width="${a.w}" height="${a.h}" rx="3"/>`;
   return "";
 }
 
@@ -1924,8 +1928,8 @@ function renderAnnotations() {
     if (a.kind === "pin" || a.kind === "text") {
       const o = annotationOrigin(a);
       pins += a.kind === "pin"
-        ? `<button class="pin${cls}" data-ann="${esc(a.id)}" style="left:${o.x}px;top:${o.y}px;--pin:${a.color}" title="${esc(a.text || "Comment")}"><span>${++n}</span></button>`
-        : `<div class="ann-label${cls}" data-ann="${esc(a.id)}" style="left:${o.x}px;top:${o.y}px;color:${a.color}" title="${esc(a.text)}">${esc(a.text)}</div>`;
+        ? `<button class="pin${cls}" data-ann="${esc(a.id)}" style="left:${o.x}px;top:${o.y}px;--pin:${markColor(a.color)}" title="${esc(a.text || "Comment")}"><span>${++n}</span></button>`
+        : `<div class="ann-label${cls}" data-ann="${esc(a.id)}" style="left:${o.x}px;top:${o.y}px;color:${markColor(a.color)}" title="${esc(a.text)}">${esc(a.text)}</div>`;
     } else {
       svg += annotationSvg(a, cls);
     }
@@ -2022,7 +2026,8 @@ async function finishAnnotation(d) {
   const canvasId = state.canvasId;
   try {
     const a = await createAnnotation(canvasId, body);
-    pushUndo("adding a mark", () => removeAnnotation(a.id), () => createAnnotation(canvasId, body));
+    let liveId = a.id; // redo makes the mark again under a new id; undo must remove that one
+    pushUndo("adding a mark", () => removeAnnotation(liveId), async () => { liveId = (await createAnnotation(canvasId, body)).id; });
     if (a.kind === "pin" || a.kind === "text") openAnnotDialog(a.id, { focus: true });
   } catch (e) {
     toast(`Could not add the mark: ${e.message}`);
@@ -2033,7 +2038,8 @@ async function finishAnnotation(d) {
 async function deleteAnnotationWithUndo(a) {
   const canvasId = state.canvasId;
   await removeAnnotation(a.id);
-  pushUndo("deleting a mark", () => createAnnotation(canvasId, annotationBody(a)), () => removeAnnotation(a.id));
+  let liveId = a.id; // undo makes the mark again under a new id; redo must remove that one
+  pushUndo("deleting a mark", async () => { liveId = (await createAnnotation(canvasId, annotationBody(a))).id; }, () => removeAnnotation(liveId));
   renderAnnotations();
 }
 
@@ -2738,7 +2744,12 @@ async function deleteNodeWithUndo(id) {
   return true;
 }
 
-const applyDockLayout = (layout) => async () => {
+// Bound to the canvas it was made on: the undo history is shared, and the user may have switched canvases since.
+const applyDockLayout = (layout, canvasId = state.canvasId) => async () => {
+  if (state.canvasId !== canvasId) {
+    await api("PATCH", `api/canvases/${encodeURIComponent(canvasId)}`, { layout: dock.cloneLayout(layout) });
+    return;
+  }
   state.dockLayout = dock.cloneLayout(layout);
   renderDock();
   persistDockLayout();

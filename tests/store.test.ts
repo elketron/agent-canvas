@@ -93,7 +93,8 @@ describe("store", () => {
     expect(store.listCanvases("*").length).toBeGreaterThanOrEqual(3);
     const sessions = store.listSessions();
     expect(sessions[0].id).toBeNull();
-    expect(sessions.filter((s) => s.id !== null)).toEqual([{ id: "ses_a", canvases: 1 }, { id: "ses_b", canvases: 1 }]);
+    // Other test files share this store, so look only at the two workspaces made here.
+    expect(sessions.filter((s) => s.id === "ses_a" || s.id === "ses_b")).toEqual([{ id: "ses_a", canvases: 1 }, { id: "ses_b", canvases: 1 }]);
 
     // The "main" canvas of a workspace is created on first use and then reused.
     const mainA = store.defaultCanvas("ses_a");
@@ -290,6 +291,38 @@ describe("store", () => {
     expect([m.states.length, m.transitions.length, m.sequences.length, m.classes.length]).toEqual([1, 0, 0, 1]);
     expect(() => store.umlRemove(c.id, "transition", "t-nope")).toThrow(/not found/);
     expect(() => store.umlRemove(c.id, "lifeline", "P")).toThrow(/kind must be/);
+  });
+
+  test("keeps a class's stereotype when it is redefined without one", () => {
+    const c = store.createCanvas("UML Stereo", "uml");
+    store.umlDefineClass(c.id, { name: "Shape", stereotype: "abstract" });
+    expect(store.umlDefineClass(c.id, { name: "Shape", attributes: ["area: number"] }).cls.stereotype).toBe("abstract");
+    expect(store.umlDefineClass(c.id, { name: "Shape", stereotype: "" }).cls.stereotype).toBeUndefined();
+  });
+
+  test("never gives a canvas the reserved id \"default\"", () => {
+    expect(store.createCanvas("Default").id).not.toBe("default");
+  });
+
+  test("an import that is refused leaves no canvases behind", () => {
+    const before = store.listCanvases("*").length;
+    const tooMany = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`k${i}`, i]));
+    expect(() => store.importCanvasSnapshots([
+      { id: "a", name: "A", nodes: [], edges: [] } as any,
+      { id: "b", name: "B", nodes: [], edges: [], shared: tooMany } as any,
+    ])).toThrow();
+    expect(store.listCanvases("*").length).toBe(before);
+  });
+
+  test("an imported mark keeps only a plain colour", () => {
+    const [imported] = store.importCanvasSnapshots([{
+      id: "marks", name: "Marks", nodes: [], edges: [],
+      annotations: [
+        { kind: "rect", x: 0, y: 0, w: 10, h: 10, color: "red\"/><img src=x onerror=alert(1)>" },
+        { kind: "rect", x: 0, y: 0, w: 10, h: 10, color: "#3a7" },
+      ],
+    } as any]);
+    expect(store.getCanvas(imported.id).annotations!.map((a) => a.color)).toEqual(["#e05a5a", "#3a7"]);
   });
 
   test("carries a UML model through an import", () => {
