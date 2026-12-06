@@ -1,6 +1,6 @@
 // Sessions: ?session=<id> scopes a workspace of canvases, for the browser and for the agent.
 import type { Browser } from "playwright-core";
-import { api, callMcp, makeChecker, mcpText, newPage } from "./harness";
+import { api, callMcp, makeChecker, mcpProcess, mcpText, newPage } from "./harness";
 
 export async function sessionsSuite(browser: Browser, base: string): Promise<number> {
   const { check, failures } = makeChecker();
@@ -86,6 +86,26 @@ export async function sessionsSuite(browser: Browser, base: string): Promise<num
   const defaults = await options();
   check("the default workspace is unchanged", defaults.includes(def.id) && !defaults.some((id) => /^(alpha|beta|gamma|delta)-/.test(id))
     && await page.evaluate(() => document.querySelector<HTMLElement>("#sessionChip")!.hidden), `${page.url()} ${JSON.stringify(defaults)}`);
+
+  // One MCP process serving two sessions at once, as a host runs it: each call stays in its own workspace.
+  const mcp = await mcpProcess(base);
+  try {
+    const replies = await Promise.all(Array.from({ length: 12 }, (_, i) => {
+      const session = i % 2 ? "kappa" : "lambda";
+      return mcp.call("create_note", { text: `note ${i} from ${session}` }, session).then((c) => ({ session, text: mcpText(c) }));
+    }));
+    const wrong = replies.filter((r) => !r.text.includes(`session=${r.session}`) || !r.text.includes(`on canvas "${r.session}-main"`));
+    check("overlapping calls from two sessions each stay in their own workspace", wrong.length === 0, JSON.stringify(wrong.slice(0, 2)));
+    const kappa = (await api<any>(base, "GET", "/api/canvases/kappa-main")).nodes.map((n: any) => n.content);
+    check("…and their notes land on their own main canvas", kappa.length === 6 && kappa.every((t: string) => t.endsWith("from kappa")), JSON.stringify(kappa));
+
+    // The session's main canvas is deleted while the MCP server runs: the next call gets a new one.
+    await api(base, "DELETE", "/api/canvases/kappa-main");
+    const after = mcpText(await mcp.call("create_note", { text: "after the delete" }, "kappa"));
+    check("a call after the main canvas was deleted gets a new main canvas", /^Created/.test(after) && /session=kappa/.test(after), after);
+  } finally {
+    mcp.close();
+  }
 
   check("no page errors", errors().length === 0, errors().join(" | "));
   await page.close();
