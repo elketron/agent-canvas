@@ -1,0 +1,32 @@
+[package]
+name = "canvas-ui"
+description = "Native egui + Lua frontend for agent-canvas built on aether-components."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-components.workspace = true
+aether-lua-ui.workspace = true
+anyhow.workspace = true
+canvas-core.workspace = true
+clap.workspace = true
+eframe = { workspace = true, features = ["links"] }
+egui.workspace = true
+futures-util.workspace = true
+image.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+canvas-server.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

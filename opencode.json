@@ -4,7 +4,7 @@
     "servers": {
       "canvas": {
         "type": "local",
-        "command": ["bun", "src/mcp.ts"]
+        "command": ["./target/release/canvas-mcp"]
       }
     }
   }
