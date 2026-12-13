@@ -11,8 +11,8 @@ license = "Apache-2.0"
 canvas-core = { path = "crates/canvas-core" }
 canvas-render = { path = "crates/canvas-render" }
 canvas-server = { path = "crates/canvas-server" }
-aether-components = { path = "../aether/components/aether-components" }
-aether-lua-ui = { path = "../aether/components/aether-lua-ui" }
+aether-components = "0.1"
+aether-lua-ui = "0.1"
 
 anyhow = "1.0"
 async-stream = "0.3"
@@ -38,6 +38,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
+
+# Standalone checkout: sibling aether repo. When vendored in aether, aether's own [patch] wins
+# (docs/decisions/0032 in aether).
+[patch.crates-io]
+aether-components = { path = "../aether/components/aether-components" }
+aether-lua-ui = { path = "../aether/components/aether-lua-ui" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
