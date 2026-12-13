@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "canvas": {
-      "command": "bun",
-      "args": ["src/mcp.ts"]
+      "command": "./target/release/canvas-mcp",
+      "args": []
     }
   }
 }
