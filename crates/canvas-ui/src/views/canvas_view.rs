@@ -16,6 +16,22 @@ use crate::views::font_px;
 
 const HEADER_H: f32 = 26.0;
 
+// Constrain the actual glyph layout, not just its clip rectangle: a clipped
+// line can otherwise leave half a glyph or bleed into the adjacent controls.
+fn fitted_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    rows: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    painter.layout_job(job)
+}
+
 struct HighlightSet {
     active: bool,
     hot_nodes: HashSet<String>,
@@ -160,7 +176,6 @@ impl CanvasAppView {
         }
 
         let hl = self.compute_highlight_set(&canvas);
-        self.draw_edges(ui, &painter, &canvas, &hl);
 
         // Draw groups first, then non-groups in order
         let mut draw_order: Vec<&Node> = canvas
@@ -169,6 +184,7 @@ impl CanvasAppView {
             .filter(|n| !self.is_hidden_by_collapse(&n.id))
             .collect();
         draw_order.sort_by_key(|n| u8::from(n.kind != NodeKind::Group));
+        self.draw_edges(ui, &painter, &canvas, &hl, &draw_order);
 
         let mut clicked_node: Option<(String, bool)> = None;
         let mut edit_node: Option<String> = None;
@@ -225,18 +241,11 @@ impl CanvasAppView {
                 egui::StrokeKind::Inside,
             );
 
-            // 2px left spine on cards & focused boards
-            if node.kind == NodeKind::Card || is_focused {
-                let spine_c = if node.kind == NodeKind::Card {
-                    card_accent
-                } else {
-                    p.accent_hi
-                }
-                .gamma_multiply(alpha_mul);
+            if is_focused && node.kind != NodeKind::Card {
                 painter.rect_filled(
                     Rect::from_min_size(screen_rect.min, Vec2::new(4.0, screen_rect.height())),
                     0.0,
-                    spine_c,
+                    p.accent_hi.gamma_multiply(alpha_mul),
                 );
             }
 
@@ -265,9 +274,9 @@ impl CanvasAppView {
                 continue;
             }
             let hdr_h = (HEADER_H * self.camera.k).clamp(4.0, 32.0);
-            let hdr_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), hdr_h));
+            let hdr_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), hdr_h.min(screen_rect.height())));
             painter.rect_filled(
-                hdr_rect,
+                hdr_rect.shrink(1.0),
                 CornerRadius {
                     nw: if node.kind == NodeKind::Group { 14 } else { 10 },
                     ne: if node.kind == NodeKind::Group { 14 } else { 10 },
@@ -276,6 +285,13 @@ impl CanvasAppView {
                 },
                 p.surface.gamma_multiply(alpha_mul),
             );
+            if node.kind == NodeKind::Card && screen_rect.height() > 18.0 {
+                painter.vline(
+                    screen_rect.left() + 1.5,
+                    screen_rect.top() + 8.0..=screen_rect.bottom() - 8.0,
+                    Stroke::new(3.0, card_accent.gamma_multiply(alpha_mul)),
+                );
+            }
             painter.line_segment(
                 [
                     Pos2::new(hdr_rect.left(), hdr_rect.bottom()),
@@ -334,23 +350,45 @@ impl CanvasAppView {
                 if node.author == canvas_core::Author::User {
                     badge_text.push_str(" · YOU");
                 }
-                badge_pill_sized(
-                    &mut h_ui,
-                    &self.theme,
-                    &badge_text,
-                    card_accent.gamma_multiply(alpha_mul),
-                    font_px(9.0, self.camera.k, 7.0, 10.5),
-                );
-                h_ui.label(
-                    egui::RichText::new(&node.title)
-                        .font(Weight::SemiBold.font(font_px(12.0, self.camera.k, 8.5, 14.0)))
-                        .color(p.fg_bright.gamma_multiply(alpha_mul)),
-                );
-
-                if screen_rect.width() > 140.0 && !self.annotating {
+                let card = node.kind == NodeKind::Card;
+                let actions = screen_rect.width() > 140.0 && !self.annotating
+                    && (!card || is_sel || ui.rect_contains_pointer(screen_rect));
+                let act = font_px(20.0, self.camera.k, 7.0, 22.0).min(hdr_h - 2.0);
+                let buttons = if card { 4.0 } else { 3.0 };
+                let reserved = if actions { (act + 2.0) * buttons + 4.0 } else { 0.0 };
+                let badge_size = font_px(9.0, self.camera.k, 7.0, 10.5);
+                let badge_width = painter.layout_no_wrap(
+                    badge_text.clone(), Weight::Bold.font(badge_size), card_accent,
+                ).size().x + 15.0;
+                let title_font = Weight::SemiBold.font(font_px(12.0, self.camera.k, 8.5, 14.0));
+                let title_space = h_ui.available_width() - reserved;
+                let show_badge = hdr_h >= 13.0 && badge_width < title_space * 0.4
+                    && (!card || painter.layout_no_wrap(node.title.clone(), title_font.clone(), p.fg_bright)
+                        .size().x + badge_width <= title_space);
+                if show_badge {
+                    badge_pill_sized(
+                        &mut h_ui, &self.theme, &badge_text,
+                        card_accent.gamma_multiply(alpha_mul), badge_size,
+                    );
+                }
+                let title_rect = h_ui.available_rect_before_wrap();
+                let title_width = title_rect.width() - reserved;
+                let mut title_end = title_rect.left();
+                if title_width > 8.0 {
+                    let title = fitted_text(
+                        &painter, &node.title,
+                        title_font,
+                        p.fg_bright.gamma_multiply(alpha_mul), title_width, 1,
+                    );
+                    title_end += title.size().x;
+                    h_ui.painter().galley(
+                        Pos2::new(title_rect.left(), hdr_rect.center().y - title.size().y * 0.5),
+                        title, Color32::PLACEHOLDER,
+                    );
+                }
+                if actions {
                     h_ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let act = font_px(20.0, self.camera.k, 7.0, 22.0);
                         if icon_button_sized(ui, &self.theme, Icon::Close, "Delete", act).clicked()
                         {
                             delete_node = Some(node.id.clone());
@@ -382,11 +420,15 @@ impl CanvasAppView {
                             && !matches!(node.kind, NodeKind::Card | NodeKind::Group)
                             && screen_rect.width() > 240.0
                         {
-                            ui.label(
-                                egui::RichText::new(&node.id)
-                                    .font(Weight::Regular.font(font_px(9.0, self.camera.k, 7.0, 10.0)))
-                                    .color(p.fg_faint.gamma_multiply(alpha_mul)),
-                            );
+                            let id = painter.layout_no_wrap(node.id.clone(),
+                                Weight::Regular.font(font_px(9.0, self.camera.k, 7.0, 10.0)), p.fg_faint);
+                            let right = ui.available_rect_before_wrap().right();
+                            if right - title_end > id.size().x + 8.0 {
+                                ui.painter().galley(
+                                    Pos2::new(right - id.size().x, hdr_rect.center().y - id.size().y * 0.5),
+                                    id, Color32::PLACEHOLDER,
+                                );
+                            }
                         }
                     });
                 }
@@ -550,6 +592,11 @@ impl CanvasAppView {
             }
             NodeKind::Card => {
                 let pad = font_px(10.0, k, 4.0, 14.0);
+                let inner = body_rect.shrink2(Vec2::new(pad, pad * 0.65));
+                if inner.width() < 12.0 || inner.height() < 9.0 {
+                    return;
+                }
+                let painter = painter.with_clip_rect(inner.intersect(clipped_body));
                 let sub = node
                     .subtitle
                     .as_deref()
@@ -557,34 +604,16 @@ impl CanvasAppView {
                     .or_else(|| node.content.lines().next())
                     .unwrap_or("");
                 let sub_font = Weight::Regular.font(font_px(11.5, k, 8.0, 13.5));
-                let line_h = (11.5 * 1.45 * k).clamp(4.0, 18.0);
-                let wrap = (body_rect.width() - pad * 2.0).max(20.0);
-                let galley = painter.layout(
-                    sub.to_owned(),
-                    sub_font,
-                    p.fg.gamma_multiply(alpha_mul),
-                    wrap,
-                );
-                let sub_pos = Pos2::new(body_rect.left() + pad, body_rect.top() + pad);
-                let sub_clip = Rect::from_min_size(
-                    sub_pos,
-                    Vec2::new(wrap, line_h * 2.0),
-                )
-                .intersect(clipped_body);
-                painter
-                    .with_clip_rect(sub_clip)
-                    .galley(sub_pos, galley, Color32::PLACEHOLDER);
-
-                let foot_y = body_rect.bottom() - pad;
                 let foot_font = Weight::Regular.font(font_px(10.0, k, 7.5, 11.5));
-                let meta = node.meta.as_deref().unwrap_or(&node.id);
-                painter.text(
-                    Pos2::new(body_rect.left() + pad, foot_y),
-                    Align2::LEFT_BOTTOM,
-                    meta,
-                    foot_font.clone(),
-                    p.fg_dim.gamma_multiply(alpha_mul),
-                );
+                let (line_h, foot_h) = ui.fonts_mut(|f| (f.row_height(&sub_font), f.row_height(&foot_font)));
+                let footer = inner.height() >= line_h + foot_h + 4.0;
+                let available = inner.height() - if footer { foot_h + 4.0 } else { 0.0 };
+                let rows = if available >= 3.0 * line_h { 3 } else if available >= 2.0 * line_h { 2 } else { 1 };
+                let galley = fitted_text(&painter, sub, sub_font, p.fg.gamma_multiply(alpha_mul), inner.width(), rows);
+                painter.galley(inner.min, galley, Color32::PLACEHOLDER);
+                if !footer {
+                    return;
+                }
 
                 let incoming = canvas
                     .edges
@@ -596,26 +625,27 @@ impl CanvasAppView {
                     .iter()
                     .filter(|e| e.from == node.id)
                     .count();
+                let mut right = inner.right() - 3.0;
+                let linked = node.sub_canvas_id.is_some();
                 let degrees = format!("← {incoming}   → {outgoing}");
-                painter.text(
-                    Pos2::new(body_rect.right() - pad, foot_y),
-                    Align2::RIGHT_BOTTOM,
-                    degrees.clone(),
-                    foot_font.clone(),
-                    p.fg_faint.gamma_multiply(alpha_mul),
-                );
-                if node.sub_canvas_id.is_some() {
-                    let deg_w = painter
-                        .layout_no_wrap(degrees.clone(), foot_font, p.fg_faint)
-                        .size()
-                        .x;
-                    painter.text(
-                        Pos2::new(body_rect.right() - pad - deg_w - 8.0 * k, foot_y),
-                        Align2::RIGHT_BOTTOM,
-                        "◈ Subgraph ›",
-                        Weight::Medium.font(font_px(10.0, k, 7.5, 11.5)),
-                        p.accent_soft.gamma_multiply(alpha_mul),
-                    );
+                let link = if linked { "Subgraph ›" } else { "" };
+                let link_width = painter.layout_no_wrap(link.to_owned(), foot_font.clone(), p.accent_soft).size().x;
+                for (text, color, reserve) in [
+                    (degrees.as_str(), p.fg_faint, link_width + 16.0),
+                    (link, p.accent_soft, 0.0),
+                ] {
+                    if text.is_empty() { continue; }
+                    let label = painter.layout_no_wrap(text.to_owned(), foot_font.clone(), color.gamma_multiply(alpha_mul));
+                    if label.size().x + reserve <= right - inner.left() {
+                        right -= label.size().x;
+                        painter.galley(Pos2::new(right, inner.bottom() - foot_h), label, Color32::PLACEHOLDER);
+                        right -= pad;
+                    }
+                }
+                if right - inner.left() > 12.0 {
+                    let meta = fitted_text(&painter, node.meta.as_deref().unwrap_or(&node.id), foot_font,
+                        p.fg_dim.gamma_multiply(alpha_mul), right - inner.left(), 1);
+                    painter.galley(Pos2::new(inner.left(), inner.bottom() - foot_h), meta, Color32::PLACEHOLDER);
                 }
             }
             NodeKind::Group => {
@@ -813,6 +843,7 @@ impl CanvasAppView {
         painter: &egui::Painter,
         canvas: &canvas_core::Canvas,
         hl: &HighlightSet,
+        visible: &[&Node],
     ) {
         struct ResolvedEdge<'a> {
             id: &'a str,
@@ -853,6 +884,11 @@ impl CanvasAppView {
             pair_groups.entry(key).or_default().push(idx);
         }
 
+        let mut occupied: Vec<_> = visible.iter()
+            .filter(|node| node.kind != NodeKind::Group)
+            .map(|node| self.camera.rect_to_screen(Self::effective_rect(node)))
+            .collect();
+        let mut labels = Vec::new();
         for (r_idx, r) in resolved.iter().enumerate() {
             let Some(na) = by_id.get(r.from_id).copied() else {
                 continue;
@@ -928,26 +964,38 @@ impl CanvasAppView {
                 ));
             }
 
-            // Label
-            let label_world = if curve.abs() > 0.5 {
-                Pos2::new(
-                    (pa.x + 2.0 * ctrl.x + pb.x) * 0.25,
-                    (pa.y + 2.0 * ctrl.y + pb.y) * 0.25,
-                )
-            } else {
-                mid
-            };
-            let label_screen = self.camera.to_screen(label_world);
             if let Some(lbl) = r.label
                 && !lbl.is_empty()
             {
-                painter.text(
-                    label_screen - Vec2::new(0.0, 8.0),
-                    Align2::CENTER_BOTTOM,
-                    lbl,
+                let text = painter.layout_no_wrap(
+                    lbl.to_owned(),
                     Weight::Regular.font(font_px(10.5, self.camera.k, 8.0, 12.0)),
                     if is_dim { p.fg_faint } else { p.fg_dim },
                 );
+                // Try the middle first, then slide along the curve past intervening nodes.
+                let size = text.size() + Vec2::new(6.0, 2.0);
+                let mut best = None;
+                let mut least = f32::INFINITY;
+                for t in [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8] {
+                    let point = self.camera.to_screen(pa.lerp(ctrl, t).lerp(ctrl.lerp(pb, t), t));
+                    for offset in [-size.y * 0.65, 0.0, size.y * 0.65] {
+                        let rect = Rect::from_center_size(point + Vec2::new(0.0, offset), size);
+                        let overlap = occupied.iter().map(|other| {
+                            let hit = other.intersect(rect);
+                            hit.width().max(0.0) * hit.height().max(0.0)
+                        }).sum::<f32>();
+                        if overlap < least {
+                            least = overlap;
+                            best = Some(rect);
+                        }
+                        if least == 0.0 { break; }
+                    }
+                    if least == 0.0 { break; }
+                }
+                if let Some(rect) = best {
+                    occupied.push(rect);
+                    labels.push((rect, text));
+                }
             }
 
             // Click edge to delete in Link mode
@@ -960,6 +1008,10 @@ impl CanvasAppView {
                     edge_id: r.id.to_owned(),
                 });
             }
+        }
+        for (rect, text) in labels {
+            painter.rect_filled(rect, 3.0, p.bg);
+            painter.galley(rect.center() - text.size() * 0.5, text, Color32::PLACEHOLDER);
         }
     }
 

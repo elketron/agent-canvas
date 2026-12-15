@@ -21,6 +21,14 @@ output { min-width:56px; text-align:center }
 img { pointer-events:none }
 .node,.uml-box { cursor:zoom-in }
 .node-body { overflow:auto }
+.node-card:not(.focus) .node-body { overflow:clip; min-height:0 }
+.node-card.focus .preview { display:none }
+.node-card.focus { z-index:1; height:auto !important; max-height:320px }
+.node-card.focus .node-body { flex:1 1 auto; min-height:0 }
+.node-card.focus .node-body { scrollbar-width:thin }
+.node-card.focus .node-title { white-space:normal; overflow-wrap:anywhere }
+.node-card.focus .node-hdr { height:auto; min-height:26px }
+.edges text { paint-order:stroke; stroke:#0e0e0f; stroke-width:4px; stroke-linejoin:round }
 .node:hover,.uml-box:hover,.focus { outline:2px solid #aa9dff }
 .linked { cursor:pointer }
 .linked .node-tag::after { content:' ↗' }
@@ -131,7 +139,9 @@ async function start() {
     $('output').textContent = `${+(100*k).toFixed(1)}%`;
   }
   function frame(target) {
-    world.querySelector('.focus')?.classList.remove('focus');
+    const previous = world.querySelector('.focus');
+    previous?.querySelector('.node-body')?.scrollTo(0,0);
+    previous?.classList.remove('focus');
     target?.classList.add('focus');
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
     for (const el of target ? [target] : world.children) {
@@ -155,6 +165,37 @@ async function start() {
     $('#caption').textContent = step ? `${index+1}/${steps.length} · ${step.caption}` : 'Explore freely';
     frame(step && [...world.querySelectorAll('.node')].find(el => el.dataset.id === step.nodeId));
   }
+  // Use measured SVG text bounds in world coordinates, independent of zoom.
+  function placeLabels() {
+    const labels = world.querySelectorAll('.edges line + text');
+    if (!labels.length) return;
+    const occupied = [...world.querySelectorAll('.node:not(.node-group)')].map(el =>
+      new DOMRect(el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight));
+    const moves = [];
+    for (const label of labels) {
+      const line = label.previousElementSibling, box = label.getBBox();
+      const length = line.getTotalLength();
+      let best, least = Infinity;
+      for (const t of [.5,.4,.6,.3,.7,.2,.8]) {
+        const point = line.getPointAtLength(length*t);
+        for (const dy of [-box.height*.7,0,box.height*.7]) {
+          const x = point.x-box.width/2, y = point.y+dy-box.height/2;
+          const rect = new DOMRect(x-2,y-1,box.width+4,box.height+2);
+          let area = 0;
+          for (const other of occupied) {
+            area += Math.max(0,Math.min(rect.right,other.right)-Math.max(rect.left,other.left))
+                  * Math.max(0,Math.min(rect.bottom,other.bottom)-Math.max(rect.top,other.top));
+          }
+          if (area < least) { best = rect; least = area; }
+          if (!least) break;
+        }
+        if (!least) break;
+      }
+      occupied.push(best);
+      moves.push([label,`translate(${best.x+2-box.x} ${best.y+1-box.y})`]);
+    }
+    for (const [label, transform] of moves) label.setAttribute('transform',transform);
+  }
   function show(restore = false) {
     const s = scene();
     document.title = s.name;
@@ -173,6 +214,7 @@ async function start() {
       return;
     }
     world.innerHTML = s.html;
+    placeLabels();
     if (!world.children.length) world.textContent = 'Empty canvas';
     for (const el of world.querySelectorAll('.node')) {
       const target = scenes.findIndex(dest => dest.id === s.links?.[el.dataset.id]);
@@ -209,7 +251,7 @@ async function start() {
   $('#plus').onclick = () => zoom(1.25);
   viewport.addEventListener('wheel', e => {
     const body = e.target.closest('.node-body');
-    if (body && body.scrollHeight > body.clientHeight && !e.ctrlKey) return;
+    if (body && !body.closest('.node-card:not(.focus)') && body.scrollHeight > body.clientHeight && !e.ctrlKey) return;
     e.preventDefault();
     zoom(Math.exp(-e.deltaY*0.002),e.clientX,e.clientY);
   },{passive:false});
