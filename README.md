@@ -12,7 +12,8 @@ A Rust infinite canvas and interactive workspace that an AI agent draws on throu
 - **Related canvases**: link peer canvases; they appear in the navigation dock with back/forward history.
 - **Sessions**: scope canvases by workspace session (`--session <id>` / MCP session metadata), so concurrent agent chats never draw on each other's boards.
 - **`.acanvas` bundles**: export a canvas and everything connected to it (drill-downs, child and linked canvases, shared UI state) as one zip file, and import it back as fresh canvases with remapped IDs.
-- **Offline HTML**: select **Export → Offline viewer (.html)** to save one read-only file. Open it directly in a modern browser to pan, zoom, focus items, follow drill-downs, and explore walkthroughs and UML views. HTML and Mermaid boards are embedded as PNGs. UI canvases and Lua boards are excluded. The WebAssembly runtime is bundled at build time; rebuild instructions are in `crates/canvas-render/viewer/runtime.rs`.
+- **Offline HTML**: select **Export → Offline viewer (.html)** and double-click the file in a modern browser. Explore read-only boards, diagrams, walkthroughs and UML views. HTML and Mermaid boards are embedded as PNGs.
+- **Interactive exports**: files with Lua apps also include their scripts, state and WebAssembly runtime (about 16 MB extra per file). On mixed boards, select **· Apps** in the canvas menu. Controls, shared state and dock layouts work offline. Changes stay in this browser for this file where local storage is available, otherwise for this session. **Reset app** restores the exported workspace. No changes or events go back to the server or agent.
 - **Folder snapshots**: save canvases to a folder as portable `.canvas.json` files and load them back without overwriting existing work.
 - **Arrows** between items, **version history** for every edit, and **multiple canvases** (one per project or topic), persisted as JSON in `data/canvases/`.
 
@@ -28,7 +29,7 @@ Open **Actions → Build Agent Canvas**, select a successful run, and download o
 | `agent-canvas-wsl-linux-x86_64` | Run `./canvas-server` in WSL and open **http://localhost:4477** in a current Windows browser with WebGL and WebAssembly enabled. Keep the `web/` directory next to the server. |
 | `agent-canvas-desktop-linux-x86_64` | Run `./canvas-ui` on a Linux desktop. It starts the server automatically. |
 
-Both include `canvas-mcp` and `canvas-demo`. The WSL package serves the full editor, including Lua UI mode, from the same origin as the API. Data and import/export paths are on the server; for example, `/mnt/c/Users/yourname/Downloads/example.html` saves to Windows from WSL. Install Chrome or Chromium **on the server** for HTML/Mermaid snapshots and screenshots.
+Both include `canvas-mcp` and `canvas-demo`. Keep `offline/` next to the desktop server for interactive HTML exports. The WSL package serves the full editor, including Lua UI mode, from the same origin as the API. Data and import/export paths are on the server; for example, `/mnt/c/Users/yourname/Downloads/example.html` saves to Windows from WSL. Install Chrome or Chromium **on the server** for HTML/Mermaid snapshots and screenshots.
 
 ## Build & Run
 

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use axum::Json;
 use axum::extract::State;
 use canvas_core::bundle::export_bundle;
-use canvas_core::{CanvasMode, Error as CoreError};
+use canvas_core::Error as CoreError;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle_path::BundlePath;
@@ -80,7 +80,7 @@ pub async fn endpoint(
         {
             path.as_mut_os_string().push(".html");
         }
-        let mut list = state
+        let list = state
             .store
             .write()
             .await
@@ -88,13 +88,7 @@ pub async fn endpoint(
         let first = list
             .first()
             .ok_or_else(|| ApiError::bad_request("canvas is required"))?;
-        if first.mode() == CanvasMode::Ui {
-            return Err(ApiError::bad_request(
-                "UI canvases cannot be exported as HTML",
-            ));
-        }
         let root = first.id.clone();
-        list.retain(|c| c.mode() != CanvasMode::Ui);
         let html = state.renderer.export_html(&list).await?;
         let canvases = list
             .into_iter()

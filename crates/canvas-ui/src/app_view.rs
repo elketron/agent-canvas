@@ -114,7 +114,13 @@ impl CanvasAppView {
             .clone()
             .unwrap_or_else(|| "main".to_owned());
         let client = BackendClient::start(config)?;
-        Ok(Self {
+        Ok(Self::with_client(client, initial_canvas, initial_session, browse_scope))
+    }
+
+    pub(crate) fn with_client(
+        client: BackendClient, initial_canvas: String, initial_session: String, browse_scope: String,
+    ) -> Self {
+        Self {
             theme: Theme::noema(),
             client,
             boot_id: None,
@@ -172,7 +178,7 @@ impl CanvasAppView {
             pending_fit_on_load: true,
             view_title: "Agent Canvas".to_owned(),
             ui_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
-        })
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -996,6 +1002,8 @@ impl CanvasAppView {
                         .is_some_and(|c| c.nodes.iter().any(|n| n.id == target));
                     if is_local_node {
                         self.focus_node(&target, now_secs);
+                    } else if self.client.server_url().is_none() {
+                        self.client.send(BackendCommand::LoadCanvas { id: target, focus_node: None });
                     } else if self.canvases.iter().any(|c| c.id == target) {
                         self.load_canvas(&target, None, false, false, None);
                     } else {
@@ -1229,7 +1237,7 @@ impl CanvasAppView {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_ui_dock_workspace(&mut self, ui: &mut egui::Ui, now_secs: f64) {
+    pub(crate) fn render_ui_dock_workspace(&mut self, ui: &mut egui::Ui, now_secs: f64) {
         let Some(canvas) = &self.canvas else {
             return;
         };
@@ -1328,6 +1336,13 @@ impl CanvasAppView {
                     self.selected_node = Some(id);
                     self.report_viewer_focus();
                 }
+                aether_components::DockAction::EditTab(_) | aether_components::DockAction::DeleteTab(_)
+                    if self.client.server_url().is_none() => {
+                    self.toasts.push(now_secs, "Board editing is disabled in this export.", Tone::Info, None);
+                }
+                aether_components::DockAction::OpenTab(id) if self.client.server_url().is_none() => {
+                    self.dock_ws.maximized_pane = self.dock_tree.find_pane_of(&id).map(str::to_owned);
+                }
                 aether_components::DockAction::EditTab(id) => self.open_editor(&id),
                 aether_components::DockAction::OpenTab(id) => {
                     if let Some(node) = by_id.get(id.as_str()) {
@@ -1364,7 +1379,8 @@ impl CanvasAppView {
         } else {
             "render"
         };
-        let url = self.client.server_url().http_url(&format!(
+        let Some(server) = self.client.server_url() else { return };
+        let url = server.http_url(&format!(
             "/api/nodes/{}/{endpoint}",
             url_encode(&node.id),
         ));

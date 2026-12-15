@@ -17,6 +17,8 @@ for variant in wsl desktop; do
     cp target/web/{index.html,wasi.js,canvas_ui.js,canvas_ui_bg.wasm} "$dir/web/"
   else
     cp target/release/canvas-ui "$dir/"
+    mkdir "$dir/offline"
+    cp target/web/{wasi.js,canvas_ui.js,canvas_ui_bg.wasm} "$dir/offline/"
   fi
   tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
 done

@@ -4,11 +4,15 @@ use wasm_bindgen::prelude::*;
 
 use crate::{CanvasAppView, ClientConfig, ServerUrl};
 
+mod offline;
+
 struct BrowserApp(CanvasAppView);
 
 impl eframe::App for BrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.0.ui(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new())
+            .show(ui, |ui| self.0.ui(ui));
     }
 }
 
@@ -24,10 +28,16 @@ pub async fn start(canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
         initial_session: query.get("session"),
     };
     let view = CanvasAppView::start(config).map_err(|e| e.to_string())?;
-    eframe::WebRunner::new().start(canvas, eframe::WebOptions::default(), Box::new(move |cc| {
-        Theme::noema().apply(&cc.egui_ctx);
-        Ok(Box::new(BrowserApp(view)))
-    })).await
+    eframe::WebRunner::new()
+        .start(
+            canvas,
+            eframe::WebOptions::default(),
+            Box::new(move |cc| {
+                Theme::noema().apply(&cc.egui_ctx);
+                Ok(Box::new(BrowserApp(view)))
+            }),
+        )
+        .await
 }
 
 // Rust and Lua's WASI libc must not maintain competing heaps in the same linear memory.

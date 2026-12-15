@@ -36,7 +36,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "export_bundle",
-            description: "Save a canvas with drill-downs, children and optionally linked canvases. Default: portable .acanvas archive including shared UI state for import_bundle. Use format=html for one offline interactive WebAssembly viewer with board snapshots, diagrams and UML (excludes UI mode). Relative paths resolve against the project root; ~ is expanded; extension added if missing.",
+            description: "Save a canvas with drill-downs, children and optionally linked canvases. Default: portable .acanvas archive including shared UI state for import_bundle. Use format=html for one offline interactive WebAssembly viewer with board snapshots, diagrams, UML and live Lua UI workspaces. Offline apps save state locally and cannot contact the agent. Relative paths resolve against the project root; ~ is expanded; extension added if missing.",
             input_schema: schema_from_merged(
                 &[&cp, &json!({
                     "file": { "type": "string", "description": "Where to write it, e.g. ~/Desktop/pricing-tool.acanvas." },

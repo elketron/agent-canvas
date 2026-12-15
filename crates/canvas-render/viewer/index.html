@@ -2,8 +2,9 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' data:; style-src 'unsafe-inline'; img-src data:">
 <title>Agent Canvas</title>
+<!--WORKSPACE_ASSETS-->
 <style>
 /*CANVAS_CSS*/
 body { margin:0; background:#0e0e0f; color:#dedde6; font:14px system-ui; color-scheme:dark; }
@@ -23,14 +24,21 @@ img { pointer-events:none }
 .node:hover,.uml-box:hover,.focus { outline:2px solid #aa9dff }
 .linked { cursor:pointer }
 .linked .node-tag::after { content:' ↗' }
+#workspace { position:fixed; inset:70px 0 0; display:grid; place-items:center; }
+#workspace canvas { width:100%; height:100%; position:absolute; inset:0; touch-action:none }
+body.apps #minus,body.apps #plus,body.apps output,body.apps #fit { display:none }
+#storage { font-size:12px; color:#b5b2c7; white-space:nowrap; padding:0 6px }
 [hidden] { display:none }
+#workspace[hidden] { display:none }
 </style>
 <main><div class="world"></div></main>
+<div id="workspace" hidden></div>
 <nav>
   <button id="back" title="Previous canvas">← Back</button>
   <select id="scenes" aria-label="Canvas or UML view"></select>
   <button id="minus" aria-label="Zoom out">−</button><output></output><button id="plus" aria-label="Zoom in">+</button>
   <button id="fit" title="Fit all (F)">Fit</button>
+  <span id="storage" hidden></span><button id="reset" hidden>Reset app</button>
 </nav>
 <footer hidden>
   <select id="flows" aria-label="Walkthrough"></select>
@@ -40,12 +48,81 @@ img { pointer-events:none }
 const scenes = SCENE_DATA;
 const $ = selector => document.querySelector(selector);
 const world = $('.world'), viewport = $('main'), chooser = $('#scenes'), flows = $('#flows');
+let editor;
+async function loadEditor() {
+  const [api,wasi] = await Promise.all([import('canvas-editor'),import('wasi_snapshot_preview1')]);
+  const source = $('#ui-wasm');
+  const binary = atob(source.textContent);
+  const bytes = new Uint8Array(binary.length);
+  for (let i=0; i<binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const wasm = await api.default({module_or_path:bytes});
+  wasi.bind(wasm.memory);
+  source.remove();
+  return api;
+}
+
 async function start() {
   const bytes = Uint8Array.from(atob('WASM_BYTES'), c => c.charCodeAt(0));
   const {instance} = await WebAssembly.instantiate(bytes);
   const runtime = instance.exports;
   const scene = () => scenes[runtime.scene()];
   scenes.forEach(s => chooser.add(new Option(s.name)));
+  const workspace = $('#workspace'), storage = $('#storage');
+  let running, transition = Promise.resolve();
+  async function switchApp(s) {
+    if (running) {
+      running.close();
+      running.free();
+      running = null;
+    }
+    workspace.replaceChildren();
+    if (!s.workspace || s !== scene()) return;
+    workspace.textContent = 'Opening workspace…';
+    const api = await (editor ??= loadEditor());
+    if (s !== scene()) return;
+    const data = structuredClone(s.workspace);
+    const key = `agent-canvas:${location.pathname}:${s.id}:${s.version}`;
+    storage.textContent = 'Local copy';
+    try {
+      s.saved ??= localStorage.getItem(key);
+    } catch { storage.textContent = 'Session only'; }
+    if (s.saved) {
+      try {
+        const saved = JSON.parse(s.saved);
+        const boards = new Map(saved.nodes.map(n => [n.id,n]));
+        for (const n of data.canvas.nodes) {
+          const previous = boards.get(n.id);
+          if (previous) { n.state = previous.state; n.title = previous.title; }
+        }
+        data.canvas.shared = saved.shared;
+        data.canvas.sharedRev = saved.sharedRev;
+        data.canvas.layout = saved.layout;
+      } catch { storage.textContent = 'Could not restore saved state'; }
+    }
+    const save = value => {
+      s.saved = value;
+      try {
+        localStorage.setItem(key,value);
+        storage.textContent = 'Saved locally';
+      } catch { storage.textContent = 'Session only'; }
+    };
+    const open = id => {
+      const dest = scenes.findIndex(item => item.id === id);
+      if (dest >= 0 && dest !== runtime.scene()) queueMicrotask(() => openScene(dest));
+      else if (dest < 0) storage.textContent = 'Target not included';
+    };
+    $('#reset').onclick = () => {
+      if (!confirm('Reset this workspace to its original state and layout?')) return;
+      s.saved = '';
+      try { localStorage.removeItem(key); } catch {}
+      show();
+    };
+    const element = document.createElement('canvas');
+    element.tabIndex = 0;
+    workspace.replaceChildren(element);
+    running = await api.open_workspace(element,JSON.stringify(data),save,open);
+    element.focus();
+  }
   function paint() {
     const x = runtime.x(), y = runtime.y(), k = runtime.scale();
     world.style.transform = `translate(${x}px,${y}px) scale(${k})`;
@@ -83,6 +160,18 @@ async function start() {
     document.title = s.name;
     chooser.selectedIndex = runtime.scene();
     $('#back').disabled = !runtime.can_back();
+    const apps = !!s.workspace;
+    document.body.classList.toggle('apps', apps);
+    viewport.hidden = apps;
+    workspace.hidden = storage.hidden = $('#reset').hidden = !apps;
+    transition = transition.then(() => switchApp(s)).catch(error => {
+      workspace.textContent = `Cannot open workspace: ${error.message || error}`;
+    });
+    if (apps) {
+      $('footer').hidden = true;
+      world.replaceChildren();
+      return;
+    }
     world.innerHTML = s.html;
     if (!world.children.length) world.textContent = 'Empty canvas';
     for (const el of world.querySelectorAll('.node')) {
@@ -104,10 +193,11 @@ async function start() {
   flows.onchange = () => walk(-2147483647);
   $('#prev').onclick = () => walk(-1);
   $('#next').onclick = () => walk(1);
-  const fit = () => { flows.selectedIndex = 0; walk(0); };
+  const fit = () => { if (!scene().workspace) { flows.selectedIndex = 0; walk(0); } };
   $('#fit').onclick = fit;
   onresize = fit;
   onkeydown = e => {
+    if (scene().workspace) return;
     if (e.key === 'Escape' || e.key === 'f') fit();
     if (e.target.tagName !== 'SELECT' && flows.selectedIndex > 0) {
       if (e.key === 'ArrowRight') walk(1);

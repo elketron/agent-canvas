@@ -25,7 +25,7 @@ pub struct BackendClient {
     cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     upd_rx: std_mpsc::Receiver<BackendUpdate>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
-    server_url: ServerUrl,
+    server_url: Option<ServerUrl>,
 }
 
 impl fmt::Debug for BackendClient {
@@ -69,8 +69,21 @@ impl BackendClient {
             cmd_tx,
             upd_rx,
             repaint_ctx,
-            server_url,
+            server_url: Some(server_url),
         })
+    }
+
+    /// Local commands are drained by the exported workspace, without a network worker.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn offline() -> (Self, tokio_mpsc::UnboundedReceiver<BackendCommand>) {
+        let (cmd_tx, commands) = tokio_mpsc::unbounded_channel();
+        let (_, upd_rx) = std_mpsc::channel();
+        (Self {
+            cmd_tx,
+            upd_rx,
+            repaint_ctx: Arc::default(),
+            server_url: None,
+        }, commands)
     }
 
     /// Attach the `egui::Context` so background updates wake the UI immediately.
@@ -84,8 +97,8 @@ impl BackendClient {
 
     /// Server base URL.
     #[must_use]
-    pub fn server_url(&self) -> &ServerUrl {
-        &self.server_url
+    pub fn server_url(&self) -> Option<&ServerUrl> {
+        self.server_url.as_ref()
     }
 
     /// Send a command to the background worker.

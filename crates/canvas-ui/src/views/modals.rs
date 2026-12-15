@@ -774,7 +774,7 @@ impl CanvasAppView {
                             },
                         );
                         ui.add_space(6.0);
-                        if bm.is_export && self.mode != canvas_core::CanvasMode::Ui {
+                        if bm.is_export {
                             let before = bm.html;
                             ui.horizontal(|ui| {
                                 ui.selectable_value(&mut bm.html, false, "Bundle (.acanvas)");
@@ -786,7 +786,7 @@ impl CanvasAppView {
                                     .display().to_string();
                             }
                             if bm.html {
-                                small_label(ui,&theme,"Includes linked canvases and snapshots · excludes UI mode");
+                                small_label(ui,&theme,"Includes linked canvases, snapshots and interactive Lua apps");
                             }
                         }
                         text_input(ui, &theme, &mut bm.path, "File path…");
