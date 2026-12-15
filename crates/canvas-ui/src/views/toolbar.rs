@@ -210,7 +210,7 @@ impl CanvasAppView {
             } else {
                 if matches!(self.mode, CanvasMode::Board | CanvasMode::Diagram)
                     && flat_button(ui, theme, "Box", self.drawing_boxes, Tone::Accent, None)
-                        .on_hover_text("Drag to draw a box · Shift-click two boxes to connect")
+                        .on_hover_text("Drag to draw a box · Ctrl-click two boxes to connect")
                         .clicked()
                 {
                     let draw = !self.drawing_boxes;
@@ -670,22 +670,22 @@ impl CanvasAppView {
         }
         let compact = ctx.content_rect().width() < 1100.0;
         let hint = match self.mode {
-            _ if self.link_from.is_some() && !self.linking => "Shift-click another box to connect · Esc to cancel",
-            _ if self.drawing_boxes => "Drag to draw · Double-click a box to edit · Shift-click two boxes to connect · Esc to finish",
+            _ if self.link_from.is_some() && !self.linking => "Ctrl-click another node to connect · Esc to cancel",
+            _ if self.drawing_boxes => "Drag to draw · Double-click to edit · Ctrl-click to connect · Shift-drag to zoom · Esc to finish",
             CanvasMode::Board if self.focused_board.is_some() => {
                 "Click another board to hop · Esc or F for the overview"
             }
             CanvasMode::Board if compact => {
-                "Click a board to focus · drag to pan · Ctrl/⌘ + scroll to zoom"
+                "Click to focus · Drag to pan · Shift-drag to zoom · F to fit"
             }
             CanvasMode::Board => {
-                "Click a board to focus it · click another to hop · drag to pan · Ctrl/⌘ + scroll to zoom"
+                "Click to focus · Drag to pan · Ctrl-click to connect · Shift-drag or Ctrl/⌘ + scroll to zoom · F to fit"
             }
             CanvasMode::Diagram if compact => {
-                "Alt+Click to inspect · Backspace to go up · F to fit"
+                "Alt+Click to inspect · Ctrl-click to connect · Shift-drag to zoom · F to fit"
             }
             CanvasMode::Diagram => {
-                "Click a layered node to enter its subgraph · Alt+Click or ⓘ to inspect · Backspace to go up · L to link · F to fit"
+                "Click to enter a subgraph · Alt+Click to inspect · Backspace to go up · Ctrl-click to connect · Shift-drag to zoom · F to fit"
             }
             CanvasMode::Uml if compact => "Click a box · drag to move · F to fit",
             CanvasMode::Uml => {

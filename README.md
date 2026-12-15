@@ -7,7 +7,8 @@ A Rust infinite canvas and interactive workspace that an AI agent draws on throu
 - **HTML boards & Mermaid diagrams**: HTML+CSS UI mockups and Mermaid diagrams are rendered asynchronously to 2× DPR cached PNG textures via warm headless Chromium (`canvas-render`) and displayed natively on the canvas.
 - **UML mode (`mode: "uml"`)**: a real UML model on the canvas — classes, interfaces, and enums with attributes and operations, relations with multiplicities, state machines, and sequence diagrams — drawn live with **TypeScript and Python code generation**.
 - **Notes & Cards**: markdown stickies (notes you add are tagged `author: "user"` so the agent can read them as feedback) and structured diagram cards with collapsible subgraph groups (`create_group`) and drill-down canvases (`sub_canvas_id`).
-- **Boxes**: in Board or Diagram, select **Box**, drag a rectangle and type a label. Enter saves, Shift+Enter adds a line. Double-click to edit, drag to move, or resize from the lower-right corner. Shift-click two boxes in order to draw an arrow. Esc exits drawing.
+- **Boxes**: in Board or Diagram, select **Box**, drag a rectangle and type a label. Enter saves, Shift+Enter adds a line. Double-click to edit, drag to move, or resize from the lower-right corner. Ctrl-click two boxes in order to draw an arrow. Esc exits drawing.
+- **Region zoom**: Shift-drag a rectangle and release to zoom to it. Esc cancels the gesture; F fits the whole canvas.
 - **Annotations**: pin comments and draw on the canvas in Annotate mode, then send the marks to the agent. **Annotate → Box** prompts for an optional label. Click a rectangle in Annotate mode to edit or remove its label.
 - **Related canvases**: link peer canvases; they appear in the navigation dock with back/forward history.
 - **Sessions**: scope canvases by workspace session (`--session <id>` / MCP session metadata), so concurrent agent chats never draw on each other's boards.

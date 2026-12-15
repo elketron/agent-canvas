@@ -70,6 +70,7 @@ impl CanvasAppView {
         // Background pan/zoom & double-click interaction
         let bg_id = egui::Id::unique(("infinite_bg", &self.canvas_id));
         let bg_resp = ui.interact(canvas_rect, bg_id, Sense::click_and_drag());
+        let connect = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
 
         if bg_resp.hovered() {
             let zoom_delta = ui.input(egui::InputState::zoom_delta);
@@ -264,7 +265,7 @@ impl CanvasAppView {
                     if resp.drag_started() {
                         self.start_node_drag(node, CanvasDragKind::Move, resp.interact_pointer_pos());
                     }
-                    if resp.double_clicked() && !ui.input(|i| i.modifiers.shift) {
+                    if resp.double_clicked() && !connect {
                         edit_node = Some(node.id.clone());
                     } else if resp.clicked() {
                         clicked_node = Some((node.id.clone(), false));
@@ -462,7 +463,7 @@ impl CanvasAppView {
                         let alt = ui.input(|i| i.modifiers.alt);
                         clicked_node = Some((node.id.clone(), alt));
                     }
-                    if body_resp.double_clicked() && node.kind == NodeKind::Note {
+                    if body_resp.double_clicked() && !connect && node.kind == NodeKind::Note {
                         edit_node = Some(node.id.clone());
                     }
                 }
@@ -482,7 +483,7 @@ impl CanvasAppView {
             self.dispatch_lua_actions(&nid, acts, now_secs);
         }
         if let Some((nid, alt)) = clicked_node {
-            self.handle_node_click(&nid, alt, ui.input(|i| i.modifiers.shift), now_secs);
+            self.handle_node_click(&nid, alt, connect, now_secs);
         }
         if let Some(nid) = inspect_node {
             self.selected_node = Some(nid);
@@ -1000,6 +1001,7 @@ impl CanvasAppView {
 
             // Click edge to delete in Link mode
             if self.linking
+                && ui.is_enabled()
                 && ui.input(|i| i.pointer.primary_clicked())
                 && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
                 && pts_screen.windows(2).any(|w| dist_to_segment(pos, w[0], w[1]) < 8.0)
@@ -1015,8 +1017,8 @@ impl CanvasAppView {
         }
     }
 
-    fn handle_node_click(&mut self, node_id: &str, alt: bool, shift: bool, now_secs: f64) {
-        if self.linking || shift {
+    fn handle_node_click(&mut self, node_id: &str, alt: bool, connect: bool, now_secs: f64) {
+        if self.linking || connect {
             if let Some(from) = self.link_from.take() {
                 if from != node_id {
                     self.client.send(BackendCommand::ConnectNodes {

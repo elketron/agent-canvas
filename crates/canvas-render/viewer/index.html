@@ -10,6 +10,8 @@
 body { margin:0; background:#0e0e0f; color:#dedde6; font:14px system-ui; color-scheme:dark; }
 main { position:fixed; inset:0; background-image:radial-gradient(#303038 1px, transparent 1px); touch-action:none; cursor:grab; user-select:none; overflow:hidden; }
 main:active { cursor:grabbing }
+#region { position:fixed; pointer-events:none; background:#aa9dff29; border:2px solid #aa9dff }
+main:has(#region:not([hidden])) { cursor:crosshair }
 nav, footer { position:fixed; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:6px; padding:7px; border:1px solid #34343b; background:#18181c; border-radius:12px; box-shadow:0 6px 24px #0006; max-width:96vw; overflow:auto }
 nav { top:12px }
 footer { bottom:12px }
@@ -39,13 +41,13 @@ body.apps #minus,body.apps #plus,body.apps output,body.apps #fit { display:none 
 [hidden] { display:none }
 #workspace[hidden] { display:none }
 </style>
-<main><div class="world"></div></main>
+<main><div class="world"></div><div id="region" hidden></div></main>
 <div id="workspace" hidden></div>
 <nav>
   <button id="back" title="Previous canvas">← Back</button>
   <select id="scenes" aria-label="Canvas or UML view"></select>
   <button id="minus" aria-label="Zoom out">−</button><output></output><button id="plus" aria-label="Zoom in">+</button>
-  <button id="fit" title="Fit all (F)">Fit</button>
+  <button id="fit" title="Fit all (F) · Shift-drag to zoom to a region">Fit</button>
   <span id="storage" hidden></span><button id="reset" hidden>Reset app</button>
 </nav>
 <footer hidden>
@@ -240,6 +242,7 @@ async function start() {
   onresize = fit;
   onkeydown = e => {
     if (scene().workspace) return;
+    if (e.key === 'Escape' && drag?.region) { cancelDrag(); return; }
     if (e.key === 'Escape' || e.key === 'f') fit();
     if (e.target.tagName !== 'SELECT' && flows.selectedIndex > 0) {
       if (e.key === 'ArrowRight') walk(1);
@@ -250,19 +253,36 @@ async function start() {
   $('#minus').onclick = () => zoom(1/1.25);
   $('#plus').onclick = () => zoom(1.25);
   viewport.addEventListener('wheel', e => {
+    if (drag?.region) { e.preventDefault(); return; }
     const body = e.target.closest('.node-body');
     if (body && !body.closest('.node-card:not(.focus)') && body.scrollHeight > body.clientHeight && !e.ctrlKey) return;
     e.preventDefault();
     zoom(Math.exp(-e.deltaY*0.002),e.clientX,e.clientY);
   },{passive:false});
   let drag;
+  const region = $('#region');
+  function cancelDrag() {
+    region.hidden = true;
+    drag = null;
+  }
+  function selection(e) {
+    const x = Math.max(0,Math.min(innerWidth,e.clientX));
+    const y = Math.max(0,Math.min(innerHeight,e.clientY));
+    return new DOMRect(Math.min(x,drag.x),Math.min(y,drag.y),Math.abs(x-drag.x),Math.abs(y-drag.y));
+  }
   viewport.onpointerdown = e => {
     if (e.button || !e.isPrimary) return;
     viewport.setPointerCapture(e.pointerId);
-    drag = {x:e.clientX,y:e.clientY,node:e.target.closest('.node,.uml-box')};
+    drag = {x:e.clientX,y:e.clientY,region:e.shiftKey,node:e.target.closest('.node,.uml-box')};
   };
   viewport.onpointermove = e => {
     if (!drag || !e.isPrimary) return;
+    if (drag.region) {
+      const r = selection(e);
+      region.hidden = false;
+      Object.assign(region.style,{left:`${r.x}px`,top:`${r.y}px`,width:`${r.width}px`,height:`${r.height}px`});
+      return;
+    }
     const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
     if (!drag.moved && Math.hypot(dx,dy)<4) return;
     drag = {x:e.clientX,y:e.clientY,moved:true};
@@ -271,12 +291,20 @@ async function start() {
   };
   viewport.onpointerup = e => {
     if (!e.isPrimary) return;
+    if (drag?.region) {
+      const r = selection(e);
+      cancelDrag();
+      if (Math.min(r.width,r.height) < 6) return;
+      runtime.pan((innerWidth-r.width)/2-r.x,(innerHeight-r.height)/2-r.y);
+      zoom(Math.max(1,Math.min((innerWidth-32)/r.width,(innerHeight-120)/r.height)));
+      return;
+    }
     const node = drag?.node;
     drag = null;
     if (node?.dataset.scene !== undefined && !e.altKey) openScene(+node.dataset.scene);
     else if (node) frame(node);
   };
-  viewport.onpointercancel = () => { drag = null; };
+  viewport.onpointercancel = viewport.onlostpointercapture = cancelDrag;
   show();
 }
 start().catch(error => { viewport.textContent = `Cannot open canvas: ${error.message}`; });

@@ -54,6 +54,7 @@ pub struct CanvasAppView {
     pub(crate) linking: bool,
     pub(crate) drawing_boxes: bool,
     pub(crate) box_start: Option<Pos2>,
+    zoom_start: Option<Pos2>,
     pub(crate) link_from: Option<String>,
     pub(crate) flow_id: Option<String>,
     pub(crate) flow_step: usize,
@@ -145,6 +146,7 @@ impl CanvasAppView {
             linking: false,
             drawing_boxes: false,
             box_start: None,
+            zoom_start: None,
             link_from: None,
             flow_id: None,
             flow_step: 0,
@@ -1387,7 +1389,46 @@ impl CanvasAppView {
         ctx.open_url(egui::OpenUrl::new_tab(url));
     }
 
+    // Capture Shift at press time so releasing it mid-drag cannot start a
+    // pan, move a node, or create a box. Paint the result above the nodes.
+    fn region_zoom(&mut self, ui: &mut egui::Ui, now_secs: f64) -> Option<Rect> {
+        let bounds = ui.clip_rect();
+        let ready = !self.annotating && ui.rect_contains_pointer(bounds)
+            && ui.input(|i| i.modifiers.shift);
+        if ready && ui.input(|i| i.pointer.primary_pressed()) {
+            self.zoom_start = ui.input(|i| i.pointer.press_origin());
+            self.camera.restore(self.camera.snapshot());
+        }
+        if ready || self.zoom_start.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let start = self.zoom_start?;
+        ui.disable();
+        ui.set_opacity(1.0);
+        let (end, released, down) = ui.input(|i| (
+            i.pointer.interact_pos(), i.pointer.primary_released(), i.pointer.primary_down(),
+        ));
+        if !down || released {
+            self.zoom_start = None;
+        }
+        let rect = Rect::from_two_pos(start, bounds.clamp(end?));
+        if rect.width().min(rect.height()) < 6.0 {
+            return None;
+        }
+        if released {
+            self.unfocus_board(false, now_secs);
+            let target = self.camera.target_for_region(rect, self.visible_canvas_rect());
+            self.camera.animate_to(target, now_secs, 0.24);
+            ui.ctx().request_repaint();
+        }
+        down.then_some(rect)
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context, now_secs: f64) {
+        if self.zoom_start.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.zoom_start = None;
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -1583,10 +1624,18 @@ impl AppView for CanvasAppView {
             );
             canvas_ui.set_clip_rect(main_rect);
 
+            let region = self.region_zoom(&mut canvas_ui, now_secs);
             if self.mode == CanvasMode::Uml {
                 self.render_uml_canvas(&mut canvas_ui, now_secs);
             } else {
                 self.render_infinite_canvas(&mut canvas_ui, now_secs);
+            }
+            if let Some(rect) = region {
+                let accent = self.theme.palette.accent_hi;
+                canvas_ui.painter().rect_filled(rect, 2.0, accent.gamma_multiply(0.16));
+                canvas_ui.painter().rect_stroke(
+                    rect, 2.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside,
+                );
             }
 
             if insp_w > 0.0 {
