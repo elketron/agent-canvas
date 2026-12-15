@@ -5,10 +5,15 @@ pub mod client;
 pub mod state;
 pub mod values;
 pub mod views;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 pub use app_view::CanvasAppView;
 pub use client::{BackendClient, ClientConfig};
 pub use values::{HexColor, ServerUrl};
+
+#[cfg(test)]
+mod drawing_test;
 
 #[cfg(test)]
 mod tests {
@@ -142,7 +147,7 @@ mod tests {
 
             let created_uml: serde_json::Value = http
                 .post(format!("{base}/api/canvases"))
-                .json(&json!({ "name": "UML Smoke", "mode": "uml" }))
+                .json(&json!({ "name": "UML Smoke", "mode": "uml", "session": "ses_test" }))
                 .send()
                 .await
                 .unwrap()
@@ -176,12 +181,15 @@ mod tests {
                 view.ui(ui);
             });
             out.textures_delta.clear();
-            if view.canvas.as_ref().is_some_and(|c| c.id == ui_canvas_id) {
+            if view.canvas.as_ref().is_some_and(|c| c.id == ui_canvas_id)
+                && view.canvases.iter().any(|c| c.id == uml_canvas_id)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(view.mode, CanvasMode::Ui);
+        assert!(view.canvases.iter().any(|c| c.id == uml_canvas_id));
 
         // Give the background HTTP worker a moment to persist Lua's state/shared/emit actions.
         std::thread::sleep(Duration::from_millis(120));
@@ -222,6 +230,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(view.mode, CanvasMode::Uml);
+        assert_eq!(view.session, "ses_test");
+        assert_eq!(view.browse_scope, "*");
         assert!(view.title().contains("UML Smoke"));
     }
 }

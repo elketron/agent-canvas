@@ -14,6 +14,8 @@ pub enum NodeKind {
     Diagram,
     /// A Markdown sticky note.
     Note,
+    /// A plain rectangle with a centered text label.
+    Box,
     /// A compact card: a badge, a title, a line of detail.
     Card,
     /// A frame around other nodes.
@@ -29,6 +31,7 @@ impl NodeKind {
             Self::Ui => (520.0, 660.0),
             Self::Diagram => (720.0, 480.0),
             Self::Note => (300.0, 220.0),
+            Self::Box => (160.0, 80.0),
             Self::Card => (260.0, 118.0),
             Self::Group => (620.0, 360.0),
         }
@@ -39,6 +42,7 @@ impl NodeKind {
     pub const fn default_title(self) -> &'static str {
         match self {
             Self::Note => "Note",
+            Self::Box => "",
             Self::Card => "Node",
             Self::Group => "Subgraph",
             Self::Html | Self::Ui | Self::Diagram => "Untitled",
@@ -53,6 +57,7 @@ impl NodeKind {
             Self::Ui => "ui",
             Self::Diagram => "diagram",
             Self::Note => "note",
+            Self::Box => "box",
             Self::Card => "card",
             Self::Group => "group",
         }

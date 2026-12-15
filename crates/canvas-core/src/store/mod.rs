@@ -167,6 +167,7 @@ pub(super) fn parse_node_kind(raw: Option<&str>) -> NodeKind {
         Some("diagram") => NodeKind::Diagram,
         Some("card") => NodeKind::Card,
         Some("group") => NodeKind::Group,
+        Some("box") => NodeKind::Box,
         _ => NodeKind::Note,
     }
 }

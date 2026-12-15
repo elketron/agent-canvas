@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' data:; style-src 'unsafe-inline'; img-src data:">
+<title>Agent Canvas</title>
+<!--WORKSPACE_ASSETS-->
+<style>
+/*CANVAS_CSS*/
+body { margin:0; background:#0e0e0f; color:#dedde6; font:14px system-ui; color-scheme:dark; }
+main { position:fixed; inset:0; background-image:radial-gradient(#303038 1px, transparent 1px); touch-action:none; cursor:grab; user-select:none; overflow:hidden; }
+main:active { cursor:grabbing }
+#region { position:fixed; pointer-events:none; background:#aa9dff29; border:2px solid #aa9dff }
+main:has(#region:not([hidden])) { cursor:crosshair }
+nav, footer { position:fixed; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:6px; padding:7px; border:1px solid #34343b; background:#18181c; border-radius:12px; box-shadow:0 6px 24px #0006; max-width:96vw; overflow:auto }
+nav { top:12px }
+footer { bottom:12px }
+button, select { font:inherit; border:none; padding:7px 10px; color:inherit; background:#282830; border-radius:6px; cursor:pointer; white-space:nowrap; max-width:35vw }
+button:hover,select:hover { background:#433d68 }
+button:disabled { opacity:.4; cursor:default }
+output { min-width:56px; text-align:center }
+#caption { padding:0 8px; min-width:10em; max-width:50vw }
+img { pointer-events:none }
+.node,.uml-box { cursor:zoom-in }
+.node-body { overflow:auto }
+.node-card:not(.focus) .node-body { overflow:clip; min-height:0 }
+.node-card.focus .preview { display:none }
+.node-card.focus { z-index:1; height:auto !important; max-height:320px }
+.node-card.focus .node-body { flex:1 1 auto; min-height:0 }
+.node-card.focus .node-body { scrollbar-width:thin }
+.node-card.focus .node-title { white-space:normal; overflow-wrap:anywhere }
+.node-card.focus .node-hdr { height:auto; min-height:26px }
+.edges text { paint-order:stroke; stroke:#0e0e0f; stroke-width:4px; stroke-linejoin:round }
+.node:hover,.uml-box:hover,.focus { outline:2px solid #aa9dff }
+.linked { cursor:pointer }
+.linked .node-tag::after { content:' ↗' }
+#workspace { position:fixed; inset:70px 0 0; display:grid; place-items:center; }
+#workspace canvas { width:100%; height:100%; position:absolute; inset:0; touch-action:none }
+body.apps #minus,body.apps #plus,body.apps output,body.apps #fit { display:none }
+#storage { font-size:12px; color:#b5b2c7; white-space:nowrap; padding:0 6px }
+[hidden] { display:none }
+#workspace[hidden] { display:none }
+</style>
+<main><div class="world"></div><div id="region" hidden></div></main>
+<div id="workspace" hidden></div>
+<nav>
+  <button id="back" title="Previous canvas">← Back</button>
+  <select id="scenes" aria-label="Canvas or UML view"></select>
+  <button id="minus" aria-label="Zoom out">−</button><output></output><button id="plus" aria-label="Zoom in">+</button>
+  <button id="fit" title="Fit all (F) · Shift-drag to zoom to a region">Fit</button>
+  <span id="storage" hidden></span><button id="reset" hidden>Reset app</button>
+</nav>
+<footer hidden>
+  <select id="flows" aria-label="Walkthrough"></select>
+  <button id="prev">‹</button><span id="caption"></span><button id="next">›</button>
+</footer>
+<script>
+const scenes = SCENE_DATA;
+const $ = selector => document.querySelector(selector);
+const world = $('.world'), viewport = $('main'), chooser = $('#scenes'), flows = $('#flows');
+let editor;
+async function loadEditor() {
+  const [api,wasi] = await Promise.all([import('canvas-editor'),import('wasi_snapshot_preview1')]);
+  const source = $('#ui-wasm');
+  const binary = atob(source.textContent);
+  const bytes = new Uint8Array(binary.length);
+  for (let i=0; i<binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const wasm = await api.default({module_or_path:bytes});
+  wasi.bind(wasm.memory);
+  source.remove();
+  return api;
+}
+
+async function start() {
+  const bytes = Uint8Array.from(atob('WASM_BYTES'), c => c.charCodeAt(0));
+  const {instance} = await WebAssembly.instantiate(bytes);
+  const runtime = instance.exports;
+  const scene = () => scenes[runtime.scene()];
+  scenes.forEach(s => chooser.add(new Option(s.name)));
+  const workspace = $('#workspace'), storage = $('#storage');
+  let running, transition = Promise.resolve();
+  async function switchApp(s) {
+    if (running) {
+      running.close();
+      running.free();
+      running = null;
+    }
+    workspace.replaceChildren();
+    if (!s.workspace || s !== scene()) return;
+    workspace.textContent = 'Opening workspace…';
+    const api = await (editor ??= loadEditor());
+    if (s !== scene()) return;
+    const data = structuredClone(s.workspace);
+    const key = `agent-canvas:${location.pathname}:${s.id}:${s.version}`;
+    storage.textContent = 'Local copy';
+    try {
+      s.saved ??= localStorage.getItem(key);
+    } catch { storage.textContent = 'Session only'; }
+    if (s.saved) {
+      try {
+        const saved = JSON.parse(s.saved);
+        const boards = new Map(saved.nodes.map(n => [n.id,n]));
+        for (const n of data.canvas.nodes) {
+          const previous = boards.get(n.id);
+          if (previous) { n.state = previous.state; n.title = previous.title; }
+        }
+        data.canvas.shared = saved.shared;
+        data.canvas.sharedRev = saved.sharedRev;
+        data.canvas.layout = saved.layout;
+      } catch { storage.textContent = 'Could not restore saved state'; }
+    }
+    const save = value => {
+      s.saved = value;
+      try {
+        localStorage.setItem(key,value);
+        storage.textContent = 'Saved locally';
+      } catch { storage.textContent = 'Session only'; }
+    };
+    const open = id => {
+      const dest = scenes.findIndex(item => item.id === id);
+      if (dest >= 0 && dest !== runtime.scene()) queueMicrotask(() => openScene(dest));
+      else if (dest < 0) storage.textContent = 'Target not included';
+    };
+    $('#reset').onclick = () => {
+      if (!confirm('Reset this workspace to its original state and layout?')) return;
+      s.saved = '';
+      try { localStorage.removeItem(key); } catch {}
+      show();
+    };
+    const element = document.createElement('canvas');
+    element.tabIndex = 0;
+    workspace.replaceChildren(element);
+    running = await api.open_workspace(element,JSON.stringify(data),save,open);
+    element.focus();
+  }
+  function paint() {
+    const x = runtime.x(), y = runtime.y(), k = runtime.scale();
+    world.style.transform = `translate(${x}px,${y}px) scale(${k})`;
+    viewport.style.backgroundPosition = `${x}px ${y}px`;
+    viewport.style.backgroundSize = `${Math.max(12,24*k)}px ${Math.max(12,24*k)}px`;
+    $('output').textContent = `${+(100*k).toFixed(1)}%`;
+  }
+  function frame(target) {
+    const previous = world.querySelector('.focus');
+    previous?.querySelector('.node-body')?.scrollTo(0,0);
+    previous?.classList.remove('focus');
+    target?.classList.add('focus');
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const el of target ? [target] : world.children) {
+      const {x,y,width,height} = el instanceof SVGElement ? el.getBBox() :
+        {x:el.offsetLeft,y:el.offsetTop,width:el.offsetWidth,height:el.offsetHeight};
+      if (!width && !height) continue;
+      left = Math.min(left,x); top = Math.min(top,y);
+      right = Math.max(right,x+width); bottom = Math.max(bottom,y+height);
+    }
+    if (isFinite(left)) runtime.frame(left,top,right-left,bottom-top,innerWidth,innerHeight-100);
+    else runtime.frame(0,0,innerWidth,innerHeight,innerWidth,innerHeight-100);
+    runtime.pan(0,50);
+    paint();
+  }
+  function walk(delta) {
+    const steps = scene().flows?.[flows.selectedIndex-1]?.steps || [];
+    const index = runtime.step(delta,steps.length);
+    const step = steps[index];
+    $('#prev').disabled = index === 0;
+    $('#next').disabled = index+1 >= steps.length;
+    $('#caption').textContent = step ? `${index+1}/${steps.length} · ${step.caption}` : 'Explore freely';
+    frame(step && [...world.querySelectorAll('.node')].find(el => el.dataset.id === step.nodeId));
+  }
+  // Use measured SVG text bounds in world coordinates, independent of zoom.
+  function placeLabels() {
+    const labels = world.querySelectorAll('.edges line + text');
+    if (!labels.length) return;
+    const occupied = [...world.querySelectorAll('.node:not(.node-group)')].map(el =>
+      new DOMRect(el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight));
+    const moves = [];
+    for (const label of labels) {
+      const line = label.previousElementSibling, box = label.getBBox();
+      const length = line.getTotalLength();
+      let best, least = Infinity;
+      for (const t of [.5,.4,.6,.3,.7,.2,.8]) {
+        const point = line.getPointAtLength(length*t);
+        for (const dy of [-box.height*.7,0,box.height*.7]) {
+          const x = point.x-box.width/2, y = point.y+dy-box.height/2;
+          const rect = new DOMRect(x-2,y-1,box.width+4,box.height+2);
+          let area = 0;
+          for (const other of occupied) {
+            area += Math.max(0,Math.min(rect.right,other.right)-Math.max(rect.left,other.left))
+                  * Math.max(0,Math.min(rect.bottom,other.bottom)-Math.max(rect.top,other.top));
+          }
+          if (area < least) { best = rect; least = area; }
+          if (!least) break;
+        }
+        if (!least) break;
+      }
+      occupied.push(best);
+      moves.push([label,`translate(${best.x+2-box.x} ${best.y+1-box.y})`]);
+    }
+    for (const [label, transform] of moves) label.setAttribute('transform',transform);
+  }
+  function show(restore = false) {
+    const s = scene();
+    document.title = s.name;
+    chooser.selectedIndex = runtime.scene();
+    $('#back').disabled = !runtime.can_back();
+    const apps = !!s.workspace;
+    document.body.classList.toggle('apps', apps);
+    viewport.hidden = apps;
+    workspace.hidden = storage.hidden = $('#reset').hidden = !apps;
+    transition = transition.then(() => switchApp(s)).catch(error => {
+      workspace.textContent = `Cannot open workspace: ${error.message || error}`;
+    });
+    if (apps) {
+      $('footer').hidden = true;
+      world.replaceChildren();
+      return;
+    }
+    world.innerHTML = s.html;
+    placeLabels();
+    if (!world.children.length) world.textContent = 'Empty canvas';
+    for (const el of world.querySelectorAll('.node')) {
+      const target = scenes.findIndex(dest => dest.id === s.links?.[el.dataset.id]);
+      if (target >= 0) {
+        el.classList.add('linked');
+        el.dataset.scene = target;
+        el.title = `Open ${scenes[target].name}`;
+      }
+    }
+    flows.replaceChildren(new Option('Explore'));
+    for (const flow of s.flows || []) flows.add(new Option(flow.name));
+    $('footer').hidden = !s.flows?.length;
+    if (restore) paint(); else walk(0);
+  }
+  function openScene(index) { runtime.navigate(index); show(); }
+  chooser.onchange = () => openScene(chooser.selectedIndex);
+  $('#back').onclick = () => { runtime.back(); show(true); };
+  flows.onchange = () => walk(-2147483647);
+  $('#prev').onclick = () => walk(-1);
+  $('#next').onclick = () => walk(1);
+  const fit = () => { if (!scene().workspace) { flows.selectedIndex = 0; walk(0); } };
+  $('#fit').onclick = fit;
+  onresize = fit;
+  onkeydown = e => {
+    if (scene().workspace) return;
+    if (e.key === 'Escape' && drag?.region) { cancelDrag(); return; }
+    if (e.key === 'Escape' || e.key === 'f') fit();
+    if (e.target.tagName !== 'SELECT' && flows.selectedIndex > 0) {
+      if (e.key === 'ArrowRight') walk(1);
+      if (e.key === 'ArrowLeft') walk(-1);
+    }
+  };
+  function zoom(factor,x=innerWidth/2,y=innerHeight/2) { runtime.zoom(x,y,factor); paint(); }
+  $('#minus').onclick = () => zoom(1/1.25);
+  $('#plus').onclick = () => zoom(1.25);
+  viewport.addEventListener('wheel', e => {
+    if (drag?.region) { e.preventDefault(); return; }
+    const body = e.target.closest('.node-body');
+    if (body && !body.closest('.node-card:not(.focus)') && body.scrollHeight > body.clientHeight && !e.ctrlKey) return;
+    e.preventDefault();
+    zoom(Math.exp(-e.deltaY*0.002),e.clientX,e.clientY);
+  },{passive:false});
+  let drag;
+  const region = $('#region');
+  function cancelDrag() {
+    region.hidden = true;
+    drag = null;
+  }
+  function selection(e) {
+    const x = Math.max(0,Math.min(innerWidth,e.clientX));
+    const y = Math.max(0,Math.min(innerHeight,e.clientY));
+    return new DOMRect(Math.min(x,drag.x),Math.min(y,drag.y),Math.abs(x-drag.x),Math.abs(y-drag.y));
+  }
+  viewport.onpointerdown = e => {
+    if (e.button || !e.isPrimary) return;
+    viewport.setPointerCapture(e.pointerId);
+    drag = {x:e.clientX,y:e.clientY,region:e.shiftKey,node:e.target.closest('.node,.uml-box')};
+  };
+  viewport.onpointermove = e => {
+    if (!drag || !e.isPrimary) return;
+    if (drag.region) {
+      const r = selection(e);
+      region.hidden = false;
+      Object.assign(region.style,{left:`${r.x}px`,top:`${r.y}px`,width:`${r.width}px`,height:`${r.height}px`});
+      return;
+    }
+    const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
+    if (!drag.moved && Math.hypot(dx,dy)<4) return;
+    drag = {x:e.clientX,y:e.clientY,moved:true};
+    runtime.pan(dx,dy);
+    paint();
+  };
+  viewport.onpointerup = e => {
+    if (!e.isPrimary) return;
+    if (drag?.region) {
+      const r = selection(e);
+      cancelDrag();
+      if (Math.min(r.width,r.height) < 6) return;
+      runtime.pan((innerWidth-r.width)/2-r.x,(innerHeight-r.height)/2-r.y);
+      zoom(Math.max(1,Math.min((innerWidth-32)/r.width,(innerHeight-120)/r.height)));
+      return;
+    }
+    const node = drag?.node;
+    drag = null;
+    if (node?.dataset.scene !== undefined && !e.altKey) openScene(+node.dataset.scene);
+    else if (node) frame(node);
+  };
+  viewport.onpointercancel = viewport.onlostpointercapture = cancelDrag;
+  show();
+}
+start().catch(error => { viewport.textContent = `Cannot open canvas: ${error.message}`; });
+</script>
+</html>

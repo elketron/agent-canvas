@@ -150,6 +150,16 @@ impl Camera {
         (x, y, k)
     }
 
+    /// Fit a screen-space selection, allowing the full interactive zoom range.
+    #[must_use]
+    pub fn target_for_region(&self, region: Rect, viewport: Rect) -> (f32, f32, f32) {
+        let ratio = (viewport.width() / region.width()).min(viewport.height() / region.height());
+        let k = (self.k * ratio).clamp(self.k, MAX_ZOOM);
+        let center = self.to_world(region.center());
+        let origin = viewport.center() - center.to_vec2() * k;
+        (origin.x, origin.y, k)
+    }
+
     /// Compute camera target focusing a single board inside `visible_rect` with neighbor context.
     #[must_use]
     pub fn target_for_focus(board_rect: Rect, visible_rect: Rect) -> (f32, f32, f32) {

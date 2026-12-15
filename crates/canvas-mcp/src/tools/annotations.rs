@@ -147,7 +147,14 @@ async fn get_annotations(
                         serde_json::to_string(&x["text"]).unwrap_or_default()
                     )
                 }
-                "rect" => format!("box {}x{}", round_i64(&x["w"]), round_i64(&x["h"])),
+                "rect" => {
+                    let mut desc = format!("box {}x{}", round_i64(&x["w"]), round_i64(&x["h"]));
+                    if !str_of(x, "text").is_empty() {
+                        desc.push(' ');
+                        desc.push_str(&x["text"].to_string());
+                    }
+                    desc
+                }
                 "arrow" => format!(
                     "arrow to ({}, {})",
                     round_sum(&x["x"], &x["dx"]),

@@ -149,15 +149,17 @@ impl CanvasAppView {
             if icon_button(ui, theme, Icon::Link, "Related canvases").clicked() {
                 self.related_modal = Some(RelatedModal::default());
             }
-            if icon_button(ui, theme, Icon::Download, "Export .acanvas bundle").clicked() {
+            if icon_button(ui, theme, Icon::Download, "Export canvas (.acanvas or offline HTML)").clicked() {
                 self.bundle_modal = Some(BundlePathModal {
                     is_export: true,
+                    html: false,
                     path: format!("{}.acanvas", self.canvas_id),
                 });
             }
             if icon_button(ui, theme, Icon::Upload, "Import .acanvas bundle").clicked() {
                 self.bundle_modal = Some(BundlePathModal {
                     is_export: false,
+                    html: false,
                     path: String::new(),
                 });
             }
@@ -206,6 +208,16 @@ impl CanvasAppView {
                     self.add_starter_node(NodeKind::Diagram, None);
                 }
             } else {
+                if matches!(self.mode, CanvasMode::Board | CanvasMode::Diagram)
+                    && flat_button(ui, theme, "Box", self.drawing_boxes, Tone::Accent, None)
+                        .on_hover_text("Drag to draw a box · Ctrl-click two boxes to connect")
+                        .clicked()
+                {
+                    let draw = !self.drawing_boxes;
+                    self.set_annotating(false);
+                    self.set_linking(false);
+                    self.drawing_boxes = draw;
+                }
                 for (label, kind) in [
                     ("Card", NodeKind::Card),
                     ("Group", NodeKind::Group),
@@ -386,6 +398,7 @@ impl CanvasAppView {
 
         // Flow walkthrough bar (Diagram mode).
         if self.mode == CanvasMode::Diagram
+            && !self.annotating
             && let Some(c) = &self.canvas
             && let Some(flows) = c.flows.as_deref()
             && !flows.is_empty()
@@ -491,7 +504,7 @@ impl CanvasAppView {
         }
 
         // UML view bar.
-        if self.mode == CanvasMode::Uml {
+        if self.mode == CanvasMode::Uml && !self.annotating {
             let views = self.uml_view_tabs();
             egui::Area::new(Id::unique("canvas_umlbar"))
                 .order(Order::Middle)
@@ -657,20 +670,22 @@ impl CanvasAppView {
         }
         let compact = ctx.content_rect().width() < 1100.0;
         let hint = match self.mode {
+            _ if self.link_from.is_some() && !self.linking => "Ctrl-click another node to connect · Esc to cancel",
+            _ if self.drawing_boxes => "Drag to draw · Double-click to edit · Ctrl-click to connect · Shift-drag to zoom · Esc to finish",
             CanvasMode::Board if self.focused_board.is_some() => {
                 "Click another board to hop · Esc or F for the overview"
             }
             CanvasMode::Board if compact => {
-                "Click a board to focus · drag to pan · Ctrl/⌘ + scroll to zoom"
+                "Click to focus · Drag to pan · Shift-drag to zoom · F to fit"
             }
             CanvasMode::Board => {
-                "Click a board to focus it · click another to hop · drag to pan · Ctrl/⌘ + scroll to zoom"
+                "Click to focus · Drag to pan · Ctrl-click to connect · Shift-drag or Ctrl/⌘ + scroll to zoom · F to fit"
             }
             CanvasMode::Diagram if compact => {
-                "Alt+Click to inspect · Backspace to go up · F to fit"
+                "Alt+Click to inspect · Ctrl-click to connect · Shift-drag to zoom · F to fit"
             }
             CanvasMode::Diagram => {
-                "Click a layered node to enter its subgraph · Alt+Click or ⓘ to inspect · Backspace to go up · L to link · F to fit"
+                "Click to enter a subgraph · Alt+Click to inspect · Backspace to go up · Ctrl-click to connect · Shift-drag to zoom · F to fit"
             }
             CanvasMode::Uml if compact => "Click a box · drag to move · F to fit",
             CanvasMode::Uml => {
@@ -925,7 +940,7 @@ impl CanvasAppView {
                                     Some(NodeKind::Html) => p.info,
                                     Some(NodeKind::Diagram) => p.accent_soft,
                                     Some(NodeKind::Note) => p.warn,
-                                    Some(NodeKind::Card) => p.ok,
+                                    Some(NodeKind::Box | NodeKind::Card) => p.ok,
                                     Some(NodeKind::Group) => aether_components::with_alpha(
                                         p.accent_soft,
                                         0x33,

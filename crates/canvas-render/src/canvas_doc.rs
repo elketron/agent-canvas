@@ -10,6 +10,8 @@ use canvas_core::{
 
 use crate::types::WorldBox;
 
+mod viewer;
+
 const CANVAS_CSS: &str = r"
   * { box-sizing: border-box; }
   .world {
@@ -53,6 +55,10 @@ const CANVAS_CSS: &str = r"
     font-size: 12px;
   }
   .node-tag {
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 10px;
     text-transform: uppercase;
     letter-spacing: 0.06em;
@@ -90,8 +96,18 @@ const CANVAS_CSS: &str = r"
     flex-direction: column;
     gap: 6px;
   }
-  .card-sub { color: #8a8880; font-size: 12px; }
-  .card-meta { color: #6a6865; font-size: 11px; }
+  .node-card .node-hdr { height:26px; }
+  .node-card .card-body { padding:8px 10px; gap:4px; overflow-wrap:anywhere; }
+  .card-sub { color:#c2c0b6; font-size:12px; line-height:1.3; }
+  .card-meta { color:#999791; font-size:11px; }
+  .node-card:not(.focus) .card-body { height:100%; }
+  .node-card:not(.focus) .card-sub {
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+  }
+  .node-card:not(.focus) .card-meta {
+    flex:none; margin-top:auto; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+  }
+  .node-card:not(.focus) .node-text { display:none; }
   .uml-box {
     position: absolute;
     width: 240px;
@@ -345,7 +361,7 @@ fn render_nodes_and_edges(
         let by_id: HashMap<&str, &Node> =
             canvas.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         out.push_str(
-            r##"<svg class="overlay" width="1" height="1"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#8a82cc"/></marker></defs>"##,
+            r##"<svg class="overlay edges" width="1" height="1"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#8a82cc"/></marker></defs>"##,
         );
         for edge in &canvas.edges {
             let (Some(a), Some(b)) =
@@ -399,10 +415,16 @@ fn edge_endpoints(a: &Node, b: &Node) -> (f64, f64, f64, f64) {
 }
 
 fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String>) {
-    let extra_class = if node.kind == NodeKind::Group {
-        " node-group"
-    } else {
-        ""
+    let id = esc_html(&node.id);
+    if node.kind == NodeKind::Box {
+        let _ = write!(out, r#"<div class="node" data-id="{id}" style="left:{}px;top:{}px;width:{}px;height:{}px;justify-content:center;text-align:center;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px">{}</div>"#,
+            node.x,node.y,node.w,node.h,esc_html(&node.title));
+        return;
+    }
+    let extra_class = match node.kind {
+        NodeKind::Group => " node-group",
+        NodeKind::Card => " node-card",
+        _ => "",
     };
     let border_style = node.color.as_deref().map_or_else(String::new, |c| {
         format!("border-color:{};", esc_html(c))
@@ -411,6 +433,7 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
         NodeKind::Html => "html",
         NodeKind::Diagram => "diagram",
         NodeKind::Note => "note",
+        NodeKind::Box => "box",
         NodeKind::Card => node.group.as_deref().unwrap_or("card"),
         NodeKind::Group => "group",
         NodeKind::Ui => "lua ui",
@@ -418,7 +441,7 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
 
     let _ = write!(
         out,
-        r#"<div class="node{extra_class}" style="left:{x:.1}px;top:{y:.1}px;width:{w:.1}px;height:{h:.1}px;{border_style}"><div class="node-hdr"><span class="node-title">{title}</span><span class="node-tag">{tag}</span></div><div class="node-body">"#,
+        r#"<div class="node{extra_class}" data-id="{id}" style="left:{x:.1}px;top:{y:.1}px;width:{w:.1}px;height:{h:.1}px;{border_style}"><div class="node-hdr"><span class="node-title">{title}</span><span class="node-tag">{tag}</span></div><div class="node-body">"#,
         x = node.x,
         y = node.y,
         w = node.w.max(80.0),
@@ -441,14 +464,16 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
         }
         NodeKind::Card => {
             out.push_str(r#"<div class="card-body">"#);
-            if let Some(sub) = &node.subtitle {
-                let _ = write!(out, r#"<div class="card-sub">{}</div>"#, esc_html(sub));
+            let subtitle = node.subtitle.as_deref().filter(|s| !s.is_empty());
+            if let Some(sub) = subtitle.or_else(|| node.content.lines().next()) {
+                let class = if subtitle.is_some() { "card-sub" } else { "card-sub preview" };
+                let _ = write!(out, r#"<div class="{class}">{}</div>"#, esc_html(sub));
             }
             if let Some(meta) = &node.meta {
                 let _ = write!(out, r#"<div class="card-meta">{}</div>"#, esc_html(meta));
             }
             if !node.content.is_empty() {
-                let snippet = truncate_chars(&node.content, 300);
+                let snippet = &node.content;
                 let _ = write!(
                     out,
                     r#"<pre class="node-text" style="padding:0">{}</pre>"#,
@@ -466,8 +491,8 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
                 );
             }
         }
-        NodeKind::Note => {
-            let snippet = truncate_chars(&node.content, 1200);
+        NodeKind::Box | NodeKind::Note => {
+            let snippet = &node.content;
             let _ = write!(out, r#"<pre class="node-text">{}</pre>"#, esc_html(snippet));
         }
         NodeKind::Ui => {
@@ -705,6 +730,9 @@ fn render_annotations(out: &mut String, canvas: &Canvas) {
                     r#"<div class="ann-label" style="left:{ox:.1}px;top:{oy:.1}px;color:{color};border:1px solid {color};">{}</div>"#,
                     esc_html(&ann.text)
                 );
+            }
+            AnnotationKind::Rect if !ann.text.is_empty() => {
+                let _ = write!(out, r#"<div class="ann-label" style="left:{ox}px;top:{oy}px;transform:translateY(-100%);white-space:pre;color:{color}">{}</div>"#,esc_html(&ann.text));
             }
             AnnotationKind::Rect | AnnotationKind::Arrow | AnnotationKind::Stroke => {}
         }

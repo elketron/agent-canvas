@@ -32,6 +32,7 @@ pub struct CanvasAppView {
     pub(crate) boot_id: Option<String>,
     pub(crate) live: bool,
     pub(crate) session: String,
+    pub(crate) browse_scope: String,
     pub(crate) canvas_id: String,
     pub(crate) canvas: Option<Canvas>,
     pub(crate) canvases: Vec<CanvasSummary>,
@@ -51,6 +52,9 @@ pub struct CanvasAppView {
     pub(crate) focused_board: Option<String>,
     pub(crate) pre_focus_view: Option<(f32, f32, f32)>,
     pub(crate) linking: bool,
+    pub(crate) drawing_boxes: bool,
+    pub(crate) box_start: Option<Pos2>,
+    zoom_start: Option<Pos2>,
     pub(crate) link_from: Option<String>,
     pub(crate) flow_id: Option<String>,
     pub(crate) flow_step: usize,
@@ -105,17 +109,25 @@ impl CanvasAppView {
     /// Returns an error if the Tokio background worker cannot be spawned.
     pub fn start(config: ClientConfig) -> anyhow::Result<Self> {
         let initial_session = config.initial_session.clone().unwrap_or_default();
+        let browse_scope = config.browse_scope();
         let initial_canvas = config
             .initial_canvas
             .clone()
             .unwrap_or_else(|| "main".to_owned());
         let client = BackendClient::start(config)?;
-        Ok(Self {
+        Ok(Self::with_client(client, initial_canvas, initial_session, browse_scope))
+    }
+
+    pub(crate) fn with_client(
+        client: BackendClient, initial_canvas: String, initial_session: String, browse_scope: String,
+    ) -> Self {
+        Self {
             theme: Theme::noema(),
             client,
             boot_id: None,
             live: false,
             session: initial_session,
+            browse_scope,
             canvas_id: initial_canvas,
             canvas: None,
             canvases: Vec::new(),
@@ -132,6 +144,9 @@ impl CanvasAppView {
             focused_board: None,
             pre_focus_view: None,
             linking: false,
+            drawing_boxes: false,
+            box_start: None,
+            zoom_start: None,
             link_from: None,
             flow_id: None,
             flow_step: 0,
@@ -165,7 +180,7 @@ impl CanvasAppView {
             pending_fit_on_load: true,
             view_title: "Agent Canvas".to_owned(),
             ui_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
-        })
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -187,7 +202,7 @@ impl CanvasAppView {
                                 focus_node: None,
                             });
                             self.client.send(BackendCommand::ListCanvases {
-                                session: self.session.clone(),
+                                session: self.browse_scope.clone(),
                             });
                         }
                         self.boot_id = Some(bid);
@@ -203,7 +218,7 @@ impl CanvasAppView {
                     let cid = canvas.id.clone();
                     self.load_canvas(&cid, None, false, false, None);
                     self.client.send(BackendCommand::ListCanvases {
-                        session: self.session.clone(),
+                        session: self.browse_scope.clone(),
                     });
                 }
                 BackendUpdate::CanvasDeleted(deleted_id) => {
@@ -213,7 +228,7 @@ impl CanvasAppView {
                         });
                     }
                     self.client.send(BackendCommand::ListCanvases {
-                        session: self.session.clone(),
+                        session: self.browse_scope.clone(),
                     });
                 }
                 BackendUpdate::CanvasLinksUpdated { canvas_id, links } => {
@@ -415,7 +430,7 @@ impl CanvasAppView {
             | WireServerEvent::Annotations { .. } => {}
             WireServerEvent::Canvases => {
                 self.client.send(BackendCommand::ListCanvases {
-                    session: self.session.clone(),
+                    session: self.browse_scope.clone(),
                 });
             }
             WireServerEvent::Canvas {
@@ -548,6 +563,8 @@ impl CanvasAppView {
             return;
         }
         self.mode = mode;
+        self.set_linking(false);
+        self.set_annotating(false);
         if mode != CanvasMode::Diagram {
             self.flow_id = None;
             self.flow_step = 0;
@@ -557,8 +574,6 @@ impl CanvasAppView {
             self.pre_focus_view = None;
         }
         if mode == CanvasMode::Ui {
-            self.set_linking(false);
-            self.set_annotating(false);
             if let Some(c) = &self.canvas {
                 self.dock_tree = to_dock_tree(c.layout.as_ref(), &c.nodes);
             }
@@ -577,6 +592,8 @@ impl CanvasAppView {
     }
 
     pub(crate) fn set_linking(&mut self, on: bool) {
+        self.drawing_boxes = false;
+        self.box_start = None;
         self.linking = on;
         self.link_from = None;
         if on {
@@ -987,6 +1004,8 @@ impl CanvasAppView {
                         .is_some_and(|c| c.nodes.iter().any(|n| n.id == target));
                     if is_local_node {
                         self.focus_node(&target, now_secs);
+                    } else if self.client.server_url().is_none() {
+                        self.client.send(BackendCommand::LoadCanvas { id: target, focus_node: None });
                     } else if self.canvases.iter().any(|c| c.id == target) {
                         self.load_canvas(&target, None, false, false, None);
                     } else {
@@ -1107,6 +1126,7 @@ impl CanvasAppView {
                 "flowchart LR\n  A[Start] --> B[Process]\n  B --> C[Done]\n",
             ),
             NodeKind::Card => ("New Card", "Markdown details shown in the Inspector."),
+            NodeKind::Box => ("", ""),
             NodeKind::Group => ("New Subgraph", "Subgraph description."),
             NodeKind::Note => ("Note", "Double-click or press ✎ to edit this Markdown note."),
         };
@@ -1219,7 +1239,7 @@ impl CanvasAppView {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_ui_dock_workspace(&mut self, ui: &mut egui::Ui, now_secs: f64) {
+    pub(crate) fn render_ui_dock_workspace(&mut self, ui: &mut egui::Ui, now_secs: f64) {
         let Some(canvas) = &self.canvas else {
             return;
         };
@@ -1248,7 +1268,7 @@ impl CanvasAppView {
                 NodeKind::Html => palette.info,
                 NodeKind::Diagram => palette.ok,
                 NodeKind::Note => palette.warn,
-                NodeKind::Card | NodeKind::Group => HexColor::parse_or(n.color.as_deref(), palette.highlight).color(),
+                NodeKind::Box | NodeKind::Card | NodeKind::Group => HexColor::parse_or(n.color.as_deref(), palette.highlight).color(),
             };
             let badge = match n.kind {
                 NodeKind::Ui | NodeKind::Html => "app",
@@ -1291,7 +1311,7 @@ impl CanvasAppView {
                     let view = image_views.entry(n.id.clone()).or_default();
                     aether_components::image_viewport(tab_ui, &theme, tex, sz, view, true);
                 }
-                NodeKind::Note | NodeKind::Card | NodeKind::Group => {
+                NodeKind::Box | NodeKind::Note | NodeKind::Card | NodeKind::Group => {
                     aether_components::scroll_pane(tab_ui, ("dock_md", &n.id), |ui| {
                         aether_components::markdown_view(ui, &theme, &n.content);
                     });
@@ -1317,6 +1337,13 @@ impl CanvasAppView {
                 aether_components::DockAction::FocusTab(id) => {
                     self.selected_node = Some(id);
                     self.report_viewer_focus();
+                }
+                aether_components::DockAction::EditTab(_) | aether_components::DockAction::DeleteTab(_)
+                    if self.client.server_url().is_none() => {
+                    self.toasts.push(now_secs, "Board editing is disabled in this export.", Tone::Info, None);
+                }
+                aether_components::DockAction::OpenTab(id) if self.client.server_url().is_none() => {
+                    self.dock_ws.maximized_pane = self.dock_tree.find_pane_of(&id).map(str::to_owned);
                 }
                 aether_components::DockAction::EditTab(id) => self.open_editor(&id),
                 aether_components::DockAction::OpenTab(id) => {
@@ -1354,19 +1381,67 @@ impl CanvasAppView {
         } else {
             "render"
         };
-        let url = self.client.server_url().http_url(&format!(
+        let Some(server) = self.client.server_url() else { return };
+        let url = server.http_url(&format!(
             "/api/nodes/{}/{endpoint}",
             url_encode(&node.id),
         ));
         ctx.open_url(egui::OpenUrl::new_tab(url));
     }
 
+    // Capture Shift at press time so releasing it mid-drag cannot start a
+    // pan, move a node, or create a box. Paint the result above the nodes.
+    fn region_zoom(&mut self, ui: &mut egui::Ui, now_secs: f64) -> Option<Rect> {
+        let bounds = ui.clip_rect();
+        let ready = !self.annotating && ui.rect_contains_pointer(bounds)
+            && ui.input(|i| i.modifiers.shift);
+        if ready && ui.input(|i| i.pointer.primary_pressed()) {
+            self.zoom_start = ui.input(|i| i.pointer.press_origin());
+            self.camera.restore(self.camera.snapshot());
+        }
+        if ready || self.zoom_start.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let start = self.zoom_start?;
+        ui.disable();
+        ui.set_opacity(1.0);
+        let (end, released, down) = ui.input(|i| (
+            i.pointer.interact_pos(), i.pointer.primary_released(), i.pointer.primary_down(),
+        ));
+        if !down || released {
+            self.zoom_start = None;
+        }
+        let rect = Rect::from_two_pos(start, bounds.clamp(end?));
+        if rect.width().min(rect.height()) < 6.0 {
+            return None;
+        }
+        if released {
+            self.unfocus_board(false, now_secs);
+            let target = self.camera.target_for_region(rect, self.visible_canvas_rect());
+            self.camera.animate_to(target, now_secs, 0.24);
+            ui.ctx().request_repaint();
+        }
+        down.then_some(rect)
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context, now_secs: f64) {
+        if self.zoom_start.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.zoom_start = None;
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
         let cmd_or_ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete))
+            && let Some(id) = &self.selected_node
+            && self.canvas.as_ref().and_then(|c| c.node(id)).is_some_and(|n| n.kind == NodeKind::Box)
+        {
+            self.confirm_delete_node = Some(id.clone());
+            return;
+        }
 
         if cmd_or_ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
             self.open_switcher();
@@ -1392,7 +1467,7 @@ impl CanvasAppView {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.annotating {
                 self.set_annotating(false);
-            } else if self.linking {
+            } else if self.linking || self.link_from.is_some() || self.drawing_boxes {
                 self.set_linking(false);
             } else if self.dock_ws.maximized_pane.is_some() {
                 self.dock_ws.maximized_pane = None;
@@ -1501,7 +1576,7 @@ impl AppView for CanvasAppView {
                 focus_node: None,
             });
             self.client.send(BackendCommand::ListCanvases {
-                session: self.session.clone(),
+                session: self.browse_scope.clone(),
             });
         }
     }
@@ -1549,10 +1624,18 @@ impl AppView for CanvasAppView {
             );
             canvas_ui.set_clip_rect(main_rect);
 
+            let region = self.region_zoom(&mut canvas_ui, now_secs);
             if self.mode == CanvasMode::Uml {
                 self.render_uml_canvas(&mut canvas_ui, now_secs);
             } else {
                 self.render_infinite_canvas(&mut canvas_ui, now_secs);
+            }
+            if let Some(rect) = region {
+                let accent = self.theme.palette.accent_hi;
+                canvas_ui.painter().rect_filled(rect, 2.0, accent.gamma_multiply(0.16));
+                canvas_ui.painter().rect_stroke(
+                    rect, 2.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside,
+                );
             }
 
             if insp_w > 0.0 {
