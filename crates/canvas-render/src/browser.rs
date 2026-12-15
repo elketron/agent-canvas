@@ -86,7 +86,7 @@ impl WarmBrowser {
             .ok_or_else(|| Error::Launch("Chromium stderr not captured".to_owned()))?;
         let mut lines = BufReader::new(stderr).lines();
 
-        let ws_url = tokio::time::timeout(Duration::from_secs(10), async {
+        let ws_url = tokio::time::timeout(Duration::from_secs(30), async {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(pos) = line.find("DevTools listening on ") {
                     let url = line[pos + "DevTools listening on ".len()..].trim().to_owned();

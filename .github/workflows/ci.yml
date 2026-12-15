@@ -26,6 +26,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      CANVAS_CHROMIUM_PATH: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +68,7 @@ jobs:
             crates/canvas-render/viewer/runtime.rs -o crates/canvas-render/viewer/runtime.wasm
       - name: Lint and test
         run: |
+          "$CANVAS_CHROMIUM_PATH" --version
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
       - name: Build native binaries and full browser editor
