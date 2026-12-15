@@ -32,6 +32,7 @@ pub struct CanvasAppView {
     pub(crate) boot_id: Option<String>,
     pub(crate) live: bool,
     pub(crate) session: String,
+    pub(crate) browse_scope: String,
     pub(crate) canvas_id: String,
     pub(crate) canvas: Option<Canvas>,
     pub(crate) canvases: Vec<CanvasSummary>,
@@ -51,6 +52,8 @@ pub struct CanvasAppView {
     pub(crate) focused_board: Option<String>,
     pub(crate) pre_focus_view: Option<(f32, f32, f32)>,
     pub(crate) linking: bool,
+    pub(crate) drawing_boxes: bool,
+    pub(crate) box_start: Option<Pos2>,
     pub(crate) link_from: Option<String>,
     pub(crate) flow_id: Option<String>,
     pub(crate) flow_step: usize,
@@ -105,6 +108,7 @@ impl CanvasAppView {
     /// Returns an error if the Tokio background worker cannot be spawned.
     pub fn start(config: ClientConfig) -> anyhow::Result<Self> {
         let initial_session = config.initial_session.clone().unwrap_or_default();
+        let browse_scope = config.browse_scope();
         let initial_canvas = config
             .initial_canvas
             .clone()
@@ -116,6 +120,7 @@ impl CanvasAppView {
             boot_id: None,
             live: false,
             session: initial_session,
+            browse_scope,
             canvas_id: initial_canvas,
             canvas: None,
             canvases: Vec::new(),
@@ -132,6 +137,8 @@ impl CanvasAppView {
             focused_board: None,
             pre_focus_view: None,
             linking: false,
+            drawing_boxes: false,
+            box_start: None,
             link_from: None,
             flow_id: None,
             flow_step: 0,
@@ -187,7 +194,7 @@ impl CanvasAppView {
                                 focus_node: None,
                             });
                             self.client.send(BackendCommand::ListCanvases {
-                                session: self.session.clone(),
+                                session: self.browse_scope.clone(),
                             });
                         }
                         self.boot_id = Some(bid);
@@ -203,7 +210,7 @@ impl CanvasAppView {
                     let cid = canvas.id.clone();
                     self.load_canvas(&cid, None, false, false, None);
                     self.client.send(BackendCommand::ListCanvases {
-                        session: self.session.clone(),
+                        session: self.browse_scope.clone(),
                     });
                 }
                 BackendUpdate::CanvasDeleted(deleted_id) => {
@@ -213,7 +220,7 @@ impl CanvasAppView {
                         });
                     }
                     self.client.send(BackendCommand::ListCanvases {
-                        session: self.session.clone(),
+                        session: self.browse_scope.clone(),
                     });
                 }
                 BackendUpdate::CanvasLinksUpdated { canvas_id, links } => {
@@ -415,7 +422,7 @@ impl CanvasAppView {
             | WireServerEvent::Annotations { .. } => {}
             WireServerEvent::Canvases => {
                 self.client.send(BackendCommand::ListCanvases {
-                    session: self.session.clone(),
+                    session: self.browse_scope.clone(),
                 });
             }
             WireServerEvent::Canvas {
@@ -548,6 +555,8 @@ impl CanvasAppView {
             return;
         }
         self.mode = mode;
+        self.set_linking(false);
+        self.set_annotating(false);
         if mode != CanvasMode::Diagram {
             self.flow_id = None;
             self.flow_step = 0;
@@ -557,8 +566,6 @@ impl CanvasAppView {
             self.pre_focus_view = None;
         }
         if mode == CanvasMode::Ui {
-            self.set_linking(false);
-            self.set_annotating(false);
             if let Some(c) = &self.canvas {
                 self.dock_tree = to_dock_tree(c.layout.as_ref(), &c.nodes);
             }
@@ -577,6 +584,8 @@ impl CanvasAppView {
     }
 
     pub(crate) fn set_linking(&mut self, on: bool) {
+        self.drawing_boxes = false;
+        self.box_start = None;
         self.linking = on;
         self.link_from = None;
         if on {
@@ -1107,6 +1116,7 @@ impl CanvasAppView {
                 "flowchart LR\n  A[Start] --> B[Process]\n  B --> C[Done]\n",
             ),
             NodeKind::Card => ("New Card", "Markdown details shown in the Inspector."),
+            NodeKind::Box => ("", ""),
             NodeKind::Group => ("New Subgraph", "Subgraph description."),
             NodeKind::Note => ("Note", "Double-click or press ✎ to edit this Markdown note."),
         };
@@ -1248,7 +1258,7 @@ impl CanvasAppView {
                 NodeKind::Html => palette.info,
                 NodeKind::Diagram => palette.ok,
                 NodeKind::Note => palette.warn,
-                NodeKind::Card | NodeKind::Group => HexColor::parse_or(n.color.as_deref(), palette.highlight).color(),
+                NodeKind::Box | NodeKind::Card | NodeKind::Group => HexColor::parse_or(n.color.as_deref(), palette.highlight).color(),
             };
             let badge = match n.kind {
                 NodeKind::Ui | NodeKind::Html => "app",
@@ -1291,7 +1301,7 @@ impl CanvasAppView {
                     let view = image_views.entry(n.id.clone()).or_default();
                     aether_components::image_viewport(tab_ui, &theme, tex, sz, view, true);
                 }
-                NodeKind::Note | NodeKind::Card | NodeKind::Group => {
+                NodeKind::Box | NodeKind::Note | NodeKind::Card | NodeKind::Group => {
                     aether_components::scroll_pane(tab_ui, ("dock_md", &n.id), |ui| {
                         aether_components::markdown_view(ui, &theme, &n.content);
                     });
@@ -1368,6 +1378,14 @@ impl CanvasAppView {
         let cmd_or_ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
         let shift = ctx.input(|i| i.modifiers.shift);
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete))
+            && let Some(id) = &self.selected_node
+            && self.canvas.as_ref().and_then(|c| c.node(id)).is_some_and(|n| n.kind == NodeKind::Box)
+        {
+            self.confirm_delete_node = Some(id.clone());
+            return;
+        }
+
         if cmd_or_ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
             self.open_switcher();
             return;
@@ -1392,7 +1410,7 @@ impl CanvasAppView {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.annotating {
                 self.set_annotating(false);
-            } else if self.linking {
+            } else if self.linking || self.link_from.is_some() || self.drawing_boxes {
                 self.set_linking(false);
             } else if self.dock_ws.maximized_pane.is_some() {
                 self.dock_ws.maximized_pane = None;
@@ -1501,7 +1519,7 @@ impl AppView for CanvasAppView {
                 focus_node: None,
             });
             self.client.send(BackendCommand::ListCanvases {
-                session: self.session.clone(),
+                session: self.browse_scope.clone(),
             });
         }
     }

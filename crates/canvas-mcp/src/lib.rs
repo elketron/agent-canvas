@@ -233,7 +233,7 @@ mod tests {
             &json!({
                 "name": "create_canvas",
                 "arguments": { "name": "Arch", "mode": "diagram" },
-                "_meta": { "composer/session": "ses_alpha" }
+                "_meta": { "ai.opencode/sessionID": "ses_alpha" }
             }),
         )
         .await;

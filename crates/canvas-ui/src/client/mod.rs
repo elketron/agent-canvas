@@ -27,8 +27,15 @@ pub struct ClientConfig {
     pub root_dir: PathBuf,
     /// Optional initial canvas id to open.
     pub initial_canvas: Option<String>,
-    /// Optional initial session workspace.
+    /// Limit discovery to this workspace. Unscoped viewers browse all sessions.
     pub initial_session: Option<String>,
+}
+
+impl ClientConfig {
+    /// The wildcard is for list requests only, never for writes or viewer focus.
+    pub(crate) fn browse_scope(&self) -> String {
+        self.initial_session.clone().unwrap_or_else(|| "*".to_owned())
+    }
 }
 
 /// Commands pushed from the egui UI thread to the background tokio client.
@@ -69,6 +76,7 @@ pub enum BackendCommand {
     /// Export a `.acanvas` bundle to `dest`.
     SaveBundle {
         canvas_id: String,
+        html: bool,
         dest: PathBuf,
     },
     /// Import a `.acanvas` bundle from `path`.

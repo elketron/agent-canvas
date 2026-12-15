@@ -36,10 +36,11 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "export_bundle",
-            description: "Save a canvas, and every canvas that belongs with it, as one .acanvas file: its drill-down (sub_canvas_id) and child canvases, and by default its related (linked) canvases, with boards, arrows, layout, flows, UML, open annotations and the shared UI state. The user can open it with the ⤒ button in the canvas UI, or you with import_bundle. Relative paths resolve against the project root; ~ is expanded; .acanvas is added if missing.",
+            description: "Save a canvas with drill-downs, children and optionally linked canvases. Default: portable .acanvas archive including shared UI state for import_bundle. Use format=html for one offline interactive WebAssembly viewer with board snapshots, diagrams and UML (excludes UI mode). Relative paths resolve against the project root; ~ is expanded; extension added if missing.",
             input_schema: schema_from_merged(
                 &[&cp, &json!({
                     "file": { "type": "string", "description": "Where to write it, e.g. ~/Desktop/pricing-tool.acanvas." },
+                    "format": { "type": "string", "enum": ["acanvas", "html"] },
                     "include_links": { "type": "boolean", "description": "Also take related (linked) canvases and what belongs with them (default true)." }
                 })],
                 &["file"],
@@ -179,7 +180,7 @@ async fn export_bundle(
         .api(
             "POST",
             "/api/bundles/save",
-            Some(json!({ "canvas": canvas, "file": file, "links": links })),
+            Some(json!({ "canvas": canvas, "file": file, "links": links, "format": args.get("format") })),
         )
         .await?;
     let bytes = r["bytes"].as_u64().unwrap_or(0);

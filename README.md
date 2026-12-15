@@ -1,23 +1,38 @@
 # Agent Canvas
 
-A native Rust infinite canvas and interactive workspace that an AI agent draws on through MCP, and that you watch and edit live in a desktop egui viewer.
+A Rust infinite canvas and interactive workspace that an AI agent draws on through MCP, and that you watch and edit live on the desktop or in a browser.
 
 - **Native desktop viewer (`canvas-ui`)**: built in Rust with `egui`/`eframe`, `aether-components`, and `aether-lua-ui` (no browser required).
 - **UI mode (`mode: "ui"`)**: a dedicated non-infinite workspace mode alongside **Board**, **Diagram**, and **UML**, with **dockable boards** (resizable horizontal/vertical splits, tabbed panes, maximize/restore, and minimized dock shelf). Interactive boards run **Lua 5.4** scripts live in egui with persistent state (`canvas.state`), shared canvas state (`canvas.shared`), and events back to the agent (`canvas.emit`).
 - **HTML boards & Mermaid diagrams**: HTML+CSS UI mockups and Mermaid diagrams are rendered asynchronously to 2× DPR cached PNG textures via warm headless Chromium (`canvas-render`) and displayed natively on the canvas.
 - **UML mode (`mode: "uml"`)**: a real UML model on the canvas — classes, interfaces, and enums with attributes and operations, relations with multiplicities, state machines, and sequence diagrams — drawn live with **TypeScript and Python code generation**.
 - **Notes & Cards**: markdown stickies (notes you add are tagged `author: "user"` so the agent can read them as feedback) and structured diagram cards with collapsible subgraph groups (`create_group`) and drill-down canvases (`sub_canvas_id`).
-- **Annotations**: pin comments and draw on the canvas in Annotate mode, then send the marks to the agent.
+- **Boxes**: in Board or Diagram, select **Box**, drag a rectangle and type a label. Enter saves, Shift+Enter adds a line. Double-click to edit, drag to move, or resize from the lower-right corner. Shift-click two boxes in order to draw an arrow. Esc exits drawing.
+- **Annotations**: pin comments and draw on the canvas in Annotate mode, then send the marks to the agent. **Annotate → Box** prompts for an optional label. Click a rectangle in Annotate mode to edit or remove its label.
 - **Related canvases**: link peer canvases; they appear in the navigation dock with back/forward history.
 - **Sessions**: scope canvases by workspace session (`--session <id>` / MCP session metadata), so concurrent agent chats never draw on each other's boards.
 - **`.acanvas` bundles**: export a canvas and everything connected to it (drill-downs, child and linked canvases, shared UI state) as one zip file, and import it back as fresh canvases with remapped IDs.
+- **Offline HTML**: select **Export → Offline viewer (.html)** to save one read-only file. Open it directly in a modern browser to pan, zoom, focus items, follow drill-downs, and explore walkthroughs and UML views. HTML and Mermaid boards are embedded as PNGs. UI canvases and Lua boards are excluded. The WebAssembly runtime is bundled at build time; rebuild instructions are in `crates/canvas-render/viewer/runtime.rs`.
 - **Folder snapshots**: save canvases to a folder as portable `.canvas.json` files and load them back without overwriting existing work.
 - **Arrows** between items, **version history** for every edit, and **multiple canvases** (one per project or topic), persisted as JSON in `data/canvases/`.
 
 Needs a Rust toolchain (2024 edition) and local Chromium/Chrome for headless HTML/Mermaid board snapshots and screenshots.
 By default `canvas-server` listens on `127.0.0.1` only — it is a local tool, not a network service.
 
+## Linux downloads
+
+Open **Actions → Build Agent Canvas**, select a successful run, and download one of its two artifacts. Unzip the download, then extract the `.tar.gz` on Linux to preserve executable permissions.
+
+| Linux x86-64 artifact | Start from the extracted directory |
+|---|---|
+| `agent-canvas-wsl-linux-x86_64` | Run `./canvas-server` in WSL and open **http://localhost:4477** in a current Windows browser with WebGL and WebAssembly enabled. Keep the `web/` directory next to the server. |
+| `agent-canvas-desktop-linux-x86_64` | Run `./canvas-ui` on a Linux desktop. It starts the server automatically. |
+
+Both include `canvas-mcp` and `canvas-demo`. The WSL package serves the full editor, including Lua UI mode, from the same origin as the API. Data and import/export paths are on the server; for example, `/mnt/c/Users/yourname/Downloads/example.html` saves to Windows from WSL. Install Chrome or Chromium **on the server** for HTML/Mermaid snapshots and screenshots.
+
 ## Build & Run
+
+The workspace expects a sibling checkout of `elketron/aether` at `../aether` for `aether-components` and `aether-lua-ui`. CI pins the revision in `.github/workflows/ci.yml` and reads it with the read-only `AETHER_DEPLOY_KEY` Actions secret.
 
 ```sh
 cargo build --release
@@ -32,11 +47,24 @@ This builds four binaries in `target/release/`:
 | `canvas-mcp` | Stdio JSON-RPC 2.0 MCP server (auto-starts `canvas-server` if needed) |
 | `canvas-demo` | Seeds interactive Lua UI demo canvases on a running `canvas-server` |
 
+To build the browser frontend, install `wasm32-unknown-unknown` with rustup, WASI SDK 34 and `wasm-bindgen-cli` 0.2.130. Set `WASI_SDK_PATH` to the SDK root and put `wasm-bindgen` on `PATH`. Then run:
+
+```sh
+scripts/build-web.sh
+CANVAS_WEB_DIR="$PWD/target/web" ./target/release/canvas-server
+```
+
+`scripts/package-linux.sh` creates both archives under `target/dist/` after the native and browser builds. Run `CHROME_BIN=chromium scripts/smoke-linux.sh` to test the packaged editor. GitHub Actions runs on `main`, `feature/**`, same-repository pull requests, or **Run workflow**.
+
 Launch the viewer (it will auto-start `canvas-server` on `127.0.0.1:4477` if not already running):
 
 ```sh
 ./target/release/canvas-ui
 ```
+
+The standalone selector and Jump search browse all sessions. `--session <id>` or
+`OPENCODE_SESSION_ID` limits them to one workspace. Opening a canvas uses its own
+session for edits and live focus. Use `--canvas <id>` to open a specific canvas.
 
 Or run the server explicitly:
 
@@ -48,6 +76,8 @@ In this repository, Claude Code and OpenCode pick up `.mcp.json` / `opencode.jso
 
 ```sh
 claude mcp add --scope user canvas -- ~/Projects/agent-canvas/target/release/canvas-mcp
+opencode mcp add canvas --global -- ~/Projects/agent-canvas/target/release/canvas-mcp
+opencode mcp list
 ```
 
 Then ask, for example: *"Diagram this app's architecture on the canvas"* or *"Mock up 3 variants of the settings page on a new canvas"*.
@@ -119,7 +149,7 @@ Reference Lua boards live in `scripts/demo-uis/`:
 | `update_node` | full replace or exact find/replace `edits`; previous content is kept as a version |
 | `get_canvas` / `get_node` | read the canvas back, including user notes and `viewer.focusedNodeId` |
 | `link_canvases` / `unlink_canvases` | relate two canvases as peers (symmetric) |
-| `export_bundle` / `import_bundle` | export/import a canvas and its connected canvases as one `.acanvas` zip file |
+| `export_bundle` / `import_bundle` | export/import a canvas and its connected canvases as one `.acanvas` zip file; use `format: "html"` on export for the offline viewer |
 | `save_canvases_to_folder` / `load_canvases_from_folder` | portable `.canvas.json` folder snapshots |
 | `connect` / `disconnect` | arrows between items |
 | `focus` | focus an item in the open viewer |

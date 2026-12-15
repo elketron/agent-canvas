@@ -13,7 +13,11 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 
 use crate::tools::url_encode;
 
-const SESSION_META: &str = "composer/session";
+const SESSION_KEYS: [&str; 3] = [
+    "ai.opencode/sessionID",
+    "composer/session",
+    "opencode/session",
+];
 
 /// Configuration for [`McpClient`] (no `impl` block).
 #[derive(Debug, Clone)]
@@ -177,13 +181,15 @@ impl McpClient {
 
     /// Resolve the session workspace for a `tools/call` request and record caller ownership.
     pub async fn resolve_session(&self, params: &Value) -> (Value, Option<String>) {
-        let meta = params.get("_meta");
-        let host = meta
-            .and_then(|m| m.get(SESSION_META).or_else(|| m.get("opencode/session")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let host = params.get("_meta").and_then(|meta| {
+            SESSION_KEYS.iter().find_map(|key| {
+                meta.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
 
         let mut caller_session = self.env_session.clone();
         if let Some(h) = host {
@@ -204,11 +210,11 @@ impl McpClient {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        if let Some(last) = self.last_session.read().await.clone() {
+        if let Some(caller) = &caller_session {
             let mut map = self.canvas_sessions.write().await;
             for key in ["canvas_id", "canvas", "canvasId"] {
                 if let Some(cid) = args.get(key).and_then(Value::as_str) {
-                    map.insert(cid.to_owned(), last.clone());
+                    map.insert(cid.to_owned(), caller.clone());
                 }
             }
         }

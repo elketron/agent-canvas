@@ -64,7 +64,8 @@ impl CanvasAppView {
             .map_or_else(|| "on the canvas".to_owned(), |n| format!("on “{}”", n.title));
         self.annot_modal = Some(crate::state::AnnotModal {
             id: a.id.clone(),
-            is_text_label: a.kind == canvas_core::AnnotationKind::Text,
+            is_text_label: matches!(a.kind, canvas_core::AnnotationKind::Text | canvas_core::AnnotationKind::Rect),
+            is_rect: a.kind == canvas_core::AnnotationKind::Rect,
             where_label,
             text: a.text.clone(),
             original_text: a.text.clone(),
@@ -80,7 +81,7 @@ impl CanvasAppView {
             loading: true,
         });
         self.client.send(BackendCommand::LoadBoards {
-            session: self.session.clone(),
+            session: self.browse_scope.clone(),
         });
     }
 
@@ -161,6 +162,10 @@ impl CanvasAppView {
             });
         }
 
+        // A canvas name also matches every board it contains. Show the canvas first.
+        if !q.is_empty() {
+            entries.sort_by_key(|entry| !entry.id.starts_with("canvas:"));
+        }
         match command_palette(
             ctx,
             &self.theme,
@@ -217,6 +222,24 @@ impl CanvasAppView {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
+                        if ed.kind == NodeKind::Box {
+                            ui.set_width(360.0);
+                            badge(ui, &theme, "BOX LABEL", Tone::Accent);
+                            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                                save = true;
+                            }
+                            text_area(ui, &theme, &mut ed.title, "Label text", 3).request_focus();
+                            ui.horizontal(|ui| {
+                                if button(ui, &theme, "Save", Tone::Accent, Some("Enter")).clicked() {
+                                    save = true;
+                                }
+                                if button(ui, &theme, "Cancel", Tone::Neutral, Some("Esc")).clicked() {
+                                    keep_open = false;
+                                }
+                                small_label(ui, &theme, "Shift+Enter for a new line");
+                            });
+                            return;
+                        }
                         ui.set_width(720.0);
                         ui.horizontal(|ui| {
                             badge(ui, &theme, ed.kind.label(), Tone::Accent);
@@ -364,7 +387,8 @@ impl CanvasAppView {
                             });
                         });
                         ui.add_space(6.0);
-                        text_area(
+                        let submit = am.is_rect && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                        let label = text_area(
                             ui,
                             &theme,
                             &mut am.text,
@@ -375,6 +399,9 @@ impl CanvasAppView {
                             },
                             4,
                         );
+                        if am.is_rect {
+                            label.request_focus();
+                        }
                         if !am.reply.is_empty() {
                             ui.add_space(4.0);
                             small_label(ui, &theme, format!("Agent: {}", am.reply));
@@ -391,9 +418,9 @@ impl CanvasAppView {
                                 },
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if button(ui, &theme, "Save", Tone::Accent, None).clicked() {
+                                if button(ui, &theme, "Save", Tone::Accent, None).clicked() || submit {
                                     let trimmed = am.text.trim().to_owned();
-                                    if trimmed.is_empty() {
+                                    if trimmed.is_empty() && !am.is_rect {
                                         if let Some(c) = &mut self.canvas
                                             && let Some(anns) = &mut c.annotations
                                         {
@@ -741,13 +768,28 @@ impl CanvasAppView {
                             ui,
                             &theme,
                             if bm.is_export {
-                                "Export .acanvas bundle"
+                                "Export canvas"
                             } else {
                                 "Import .acanvas bundle"
                             },
                         );
                         ui.add_space(6.0);
-                        text_input(ui, &theme, &mut bm.path, "Path to .acanvas file…");
+                        if bm.is_export && self.mode != canvas_core::CanvasMode::Ui {
+                            let before = bm.html;
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut bm.html, false, "Bundle (.acanvas)");
+                                ui.selectable_value(&mut bm.html, true, "Offline viewer (.html)");
+                            });
+                            if bm.html != before && !bm.path.trim().is_empty() {
+                                bm.path = PathBuf::from(&bm.path)
+                                    .with_extension(if bm.html { "html" } else { "acanvas" })
+                                    .display().to_string();
+                            }
+                            if bm.html {
+                                small_label(ui,&theme,"Includes linked canvases and snapshots · excludes UI mode");
+                            }
+                        }
+                        text_input(ui, &theme, &mut bm.path, "File path…");
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if button(ui, &theme, "Cancel", Tone::Neutral, None).clicked() {
@@ -762,6 +804,7 @@ impl CanvasAppView {
                                     if bm.is_export {
                                         self.client.send(BackendCommand::SaveBundle {
                                             canvas_id: self.canvas_id.clone(),
+                                            html: bm.html,
                                             dest: p,
                                         });
                                     } else {

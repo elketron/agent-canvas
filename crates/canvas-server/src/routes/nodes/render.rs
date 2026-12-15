@@ -30,7 +30,7 @@ pub async fn endpoint(
 </body></html>"#
             )
         }
-        NodeKind::Card | NodeKind::Group => {
+        NodeKind::Box | NodeKind::Card | NodeKind::Group => {
             let title = esc_html(&node.title);
             let content = esc_html(&node.content);
             let group_html = node.group.as_ref().map_or_else(String::new, |g| {

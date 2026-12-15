@@ -1,46 +1,91 @@
-name: CI
+name: Build Agent Canvas
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: canvas-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test (Bun)
-    runs-on: ubuntu-latest
+  linux:
+    # Forks must not receive the private Aether checkout or its deploy key.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: agent-canvas
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          bun-version-file: package.json
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Run tests
-        run: bun test
-
-      - name: Smoke test the server
+          path: agent-canvas
+          persist-credentials: false
+      - name: Check out pinned Aether components
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: elketron/aether
+          ref: 3c036acc679d906bafade4f638d6174d11ce79cb
+          ssh-key: ${{ secrets.AETHER_DEPLOY_KEY }}
+          persist-credentials: false
+          path: aether
+          sparse-checkout: |
+            components/aether-components
+            components/aether-lua-ui
+      - name: Install Rust and Linux development libraries
         run: |
-          export CANVAS_PORT=4488
-          export CANVAS_DATA_DIR="$RUNNER_TEMP/canvases"
-          export CANVAS_EVENTS_FILE="$RUNNER_TEMP/ui-events.json"
-          bun start > "$RUNNER_TEMP/server.log" 2>&1 &
-          for _ in $(seq 1 30); do
-            curl -fsS "http://127.0.0.1:4488/" > /dev/null && break
-            sleep 1
-          done
-          curl -fsS "http://127.0.0.1:4488/" > /dev/null
-          curl -fsS "http://127.0.0.1:4488/api/canvases" > /dev/null
-          echo "server is up"
-
-      - name: Server log (on failure)
-        if: failure()
-        run: cat "$RUNNER_TEMP/server.log"
+          rustup toolchain install 1.100.0 --profile minimal --component clippy --target wasm32-unknown-unknown
+          rustup override set 1.100.0
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev
+      - name: Install WASI SDK and matching wasm-bindgen
+        run: |
+          sdk=wasi-sdk-34.0-x86_64-linux
+          bindgen=wasm-bindgen-0.2.130-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$sdk.tar.gz" -o "$RUNNER_TEMP/sdk.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$bindgen.tar.gz" -o "$RUNNER_TEMP/bindgen.tar.gz"
+          echo "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  $RUNNER_TEMP/sdk.tar.gz" | sha256sum -c -
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $RUNNER_TEMP/bindgen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/sdk.tar.gz" -C "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/bindgen.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/$sdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/$bindgen" >> "$GITHUB_PATH"
+      - name: Rebuild standalone HTML runtime
+        run: |
+          rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib \
+            -C opt-level=z -C panic=abort -C strip=symbols \
+            crates/canvas-render/viewer/runtime.rs -o crates/canvas-render/viewer/runtime.wasm
+      - name: Lint and test
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Build native binaries and full browser editor
+        run: |
+          cargo build --locked --release --workspace --bins
+          scripts/build-web.sh
+      - name: Package and smoke-test both downloads
+        run: |
+          scripts/package-linux.sh
+          scripts/smoke-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-canvas-wsl-linux-x86_64
+          path: agent-canvas/target/dist/agent-canvas-wsl-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-canvas-desktop-linux-x86_64
+          path: agent-canvas/target/dist/agent-canvas-desktop-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0

@@ -71,6 +71,35 @@ impl CanvasAppView {
 
         if self.annotating {
             self.handle_annotation_input(ui, &bg_resp);
+        } else if self.drawing_boxes {
+            if bg_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if bg_resp.clicked() {
+                self.link_from = None;
+            }
+            if bg_resp.drag_started_by(egui::PointerButton::Primary) {
+                self.box_start = ui.input(|i| i.pointer.press_origin()).map(|pos| self.camera.to_world(pos));
+            }
+            if let Some(origin) = self.box_start
+                && let Some(end) = bg_resp.interact_pointer_pos()
+            {
+                let start = self.camera.to_screen(origin);
+                let rect = Rect::from_two_pos(start, end);
+                painter.rect_stroke(rect, 4.0, Stroke::new(2.0, p.accent_hi), egui::StrokeKind::Inside);
+                if bg_resp.drag_stopped() && rect.width().min(rect.height()) >= 6.0 {
+                    let r = Rect::from_two_pos(self.camera.to_world(start), self.camera.to_world(end));
+                    self.link_from = None;
+                    self.client.send(BackendCommand::CreateNode {
+                        canvas_id: self.canvas_id.clone(),
+                        body: json!({"type":"box","author":"user","x":r.min.x,"y":r.min.y,
+                            "w":r.width(),"h":r.height()}),
+                    });
+                }
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.box_start = None;
+            }
         } else {
             if bg_resp.dragged() && self.drag.is_none() {
                 self.camera.pan_by(bg_resp.drag_delta());
@@ -82,9 +111,7 @@ impl CanvasAppView {
                     self.selected_node = None;
                     self.report_viewer_focus();
                 }
-                if self.linking {
-                    self.link_from = None;
-                }
+                self.link_from = None;
             }
             if bg_resp.double_clicked()
                 && let Some(pos) = bg_resp.interact_pointer_pos()
@@ -99,7 +126,7 @@ impl CanvasAppView {
             return;
         };
 
-        if canvas.nodes.is_empty() {
+        if canvas.nodes.is_empty() && !self.drawing_boxes && !self.annotating {
             let center = canvas_rect.center();
             painter.text(
                 Pos2::new(center.x, center.y - 32.0),
@@ -213,6 +240,30 @@ impl CanvasAppView {
                 );
             }
 
+            if node.kind == NodeKind::Box {
+                let label = painter.layout(
+                    node.title.clone(),
+                    Weight::SemiBold.font(15.0 * self.camera.k),
+                    p.fg_bright.gamma_multiply(alpha_mul),
+                    (screen_rect.width() - 8.0).max(1.0),
+                );
+                painter.with_clip_rect(screen_rect.intersect(canvas_rect)).galley(
+                    screen_rect.center() - label.size() * 0.5, label, Color32::PLACEHOLDER,
+                );
+                if !self.annotating {
+                    let resp = ui.interact(screen_rect, egui::Id::unique(("box", &node.id)), Sense::click_and_drag());
+                    if resp.drag_started() {
+                        self.start_node_drag(node, CanvasDragKind::Move, resp.interact_pointer_pos());
+                    }
+                    if resp.double_clicked() && !ui.input(|i| i.modifiers.shift) {
+                        edit_node = Some(node.id.clone());
+                    } else if resp.clicked() {
+                        clicked_node = Some((node.id.clone(), false));
+                    }
+                }
+                self.resize_handle(ui, &painter, node, screen_rect, alpha_mul);
+                continue;
+            }
             let hdr_h = (HEADER_H * self.camera.k).clamp(4.0, 32.0);
             let hdr_rect = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), hdr_h));
             painter.rect_filled(
@@ -375,40 +426,7 @@ impl CanvasAppView {
                 }
             }
 
-            // Resize handle at bottom-right
-            if !(self.annotating || node.kind == NodeKind::Group && node.collapsed == Some(true)) {
-                let handle_rect = Rect::from_min_size(
-                    screen_rect.max - Vec2::splat(14.0),
-                    Vec2::splat(14.0),
-                );
-                let res_resp = ui.interact(
-                    handle_rect,
-                    egui::Id::unique(("node_resize", &node.id)),
-                    Sense::drag(),
-                );
-                if res_resp.hovered() || res_resp.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-                }
-                let grip_c = p.fg_faint.gamma_multiply(0.6 * alpha_mul);
-                let step = font_px(5.0, self.camera.k, 3.0, 6.0);
-                let corner = screen_rect.max - Vec2::splat(2.0);
-                for off in [step, step * 2.0, step * 3.0] {
-                    painter.line_segment(
-                        [
-                            Pos2::new(corner.x - off, corner.y - 1.0),
-                            Pos2::new(corner.x - 1.0, corner.y - off),
-                        ],
-                        Stroke::new(1.0, grip_c),
-                    );
-                }
-                if res_resp.drag_started() {
-                    self.start_node_drag(
-                        node,
-                        CanvasDragKind::Resize,
-                        res_resp.interact_pointer_pos(),
-                    );
-                }
-            }
+            self.resize_handle(ui, &painter, node, screen_rect, alpha_mul);
         }
 
         // Ongoing node drag / resize update
@@ -422,7 +440,7 @@ impl CanvasAppView {
             self.dispatch_lua_actions(&nid, acts, now_secs);
         }
         if let Some((nid, alt)) = clicked_node {
-            self.handle_node_click(&nid, alt, now_secs);
+            self.handle_node_click(&nid, alt, ui.input(|i| i.modifiers.shift), now_secs);
         }
         if let Some(nid) = inspect_node {
             self.selected_node = Some(nid);
@@ -496,6 +514,7 @@ impl CanvasAppView {
                     );
                 }
             }
+            NodeKind::Box => {} // Painted without a header.
             NodeKind::Note => {
                 let note_bg = if node.author == canvas_core::Author::User {
                     p.accent_deep
@@ -944,8 +963,8 @@ impl CanvasAppView {
         }
     }
 
-    fn handle_node_click(&mut self, node_id: &str, alt: bool, now_secs: f64) {
-        if self.linking {
+    fn handle_node_click(&mut self, node_id: &str, alt: bool, shift: bool, now_secs: f64) {
+        if self.linking || shift {
             if let Some(from) = self.link_from.take() {
                 if from != node_id {
                     self.client.send(BackendCommand::ConnectNodes {
@@ -960,6 +979,12 @@ impl CanvasAppView {
             return;
         }
 
+        self.link_from = None;
+        if self.canvas.as_ref().and_then(|c| c.node(node_id)).is_some_and(|n| n.kind == NodeKind::Box) {
+            self.selected_node = Some(node_id.to_owned());
+            self.report_viewer_focus();
+            return;
+        }
         if self.mode == CanvasMode::Board {
             self.focus_board(node_id, now_secs, true);
             return;
@@ -1017,6 +1042,30 @@ impl CanvasAppView {
         });
     }
 
+    fn resize_handle(&mut self, ui: &egui::Ui, painter: &egui::Painter, node: &Node, rect: Rect, alpha: f32) {
+        if self.annotating || node.kind == NodeKind::Group && node.collapsed == Some(true) {
+            return;
+        }
+        let size = 14.0_f32.min(rect.width() * 0.4).min(rect.height() * 0.4);
+        let handle = Rect::from_min_max(rect.max - Vec2::splat(size), rect.max);
+        let response = ui.interact(handle, egui::Id::unique(("node_resize", &node.id)), Sense::drag());
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        }
+        let color = self.theme.palette.fg_faint.gamma_multiply(0.6 * alpha);
+        let step = font_px(5.0, self.camera.k, 3.0, 6.0).min(size / 3.0);
+        let corner = rect.max - Vec2::splat(2.0);
+        for off in [step, step * 2.0, step * 3.0] {
+            painter.line_segment(
+                [corner - Vec2::new(off, 1.0), corner - Vec2::new(1.0, off)],
+                Stroke::new(1.0, color),
+            );
+        }
+        if response.drag_started() {
+            self.start_node_drag(node, CanvasDragKind::Resize, response.interact_pointer_pos());
+        }
+    }
+
     fn update_node_drag(&mut self, ui: &egui::Ui) {
         let Some(drag) = self.drag.clone() else {
             return;
@@ -1040,8 +1089,9 @@ impl CanvasAppView {
                         if let Some(m) = drag.initial_moves.first()
                             && let Some(n) = c.nodes.iter_mut().find(|x| x.id == m.id)
                         {
-                            n.w = (m.w.unwrap_or(n.w) + dx).max(160.0).round();
-                            n.h = (m.h.unwrap_or(n.h) + dy).max(80.0).round();
+                            let (w,h) = if n.kind == NodeKind::Box { (6.0,6.0) } else { (160.0,80.0) };
+                            n.w = (m.w.unwrap_or(n.w) + dx).max(w).round();
+                            n.h = (m.h.unwrap_or(n.h) + dy).max(h).round();
                         }
                     }
                 }
@@ -1089,7 +1139,7 @@ impl CanvasAppView {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_annotations(
+    pub(super) fn render_annotations(
         &mut self,
         ui: &mut egui::Ui,
         painter: &egui::Painter,
@@ -1207,6 +1257,16 @@ impl CanvasAppView {
                         Stroke::new(2.0, stroke_col),
                         egui::StrokeKind::Inside,
                     );
+                    let label = painter.layout_no_wrap(ann.text.clone(), Weight::SemiBold.font(12.0), stroke_col);
+                    let r = Rect::from_min_size(sr.left_top() - Vec2::new(0.0, label.size().y + 6.0),
+                        label.size() + Vec2::new(10.0, 6.0));
+                    if !ann.text.is_empty() {
+                        painter.rect_filled(r, 3.0, self.theme.palette.bg_deep);
+                        painter.galley(r.min + Vec2::new(5.0, 3.0), label, stroke_col);
+                    }
+                    if self.annotating && ui.interact(sr.union(r), egui::Id::unique(("ann_rect",&ann.id)), Sense::click()).clicked() {
+                        open_ann_id = Some(ann.id.clone());
+                    }
                 }
             }
         }
@@ -1253,7 +1313,7 @@ impl CanvasAppView {
         }
     }
 
-    fn handle_annotation_input(&mut self, ui: &egui::Ui, bg_resp: &egui::Response) {
+    pub(super) fn handle_annotation_input(&mut self, ui: &egui::Ui, bg_resp: &egui::Response) {
         let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
         else {
             return;
@@ -1265,8 +1325,10 @@ impl CanvasAppView {
         if self.ann_draft.is_none()
             && (bg_resp.drag_started() || bg_resp.clicked())
         {
+            let start = ui.input(|i| i.pointer.press_origin()).map_or(w, |p| self.camera.to_world(p));
+            let (wx, wy) = (f64::from(start.x), f64::from(start.y));
             let hit = self.visible_nodes().into_iter().rev().find(|n| {
-                n.kind != NodeKind::Group && Self::effective_rect(n).contains(w)
+                self.mode != CanvasMode::Uml && n.kind != NodeKind::Group && Self::effective_rect(n).contains(start)
             });
             let (node_id, origin) = match hit {
                 Some(n) => (Some(n.id.clone()), (n.x, n.y)),
@@ -1364,7 +1426,7 @@ impl CanvasAppView {
             body["nodeId"] = json!(nid);
         }
         body["color"] = json!(self.ann_color);
-        let open_editor_after = matches!(d.kind, AnnTool::Pin | AnnTool::Text);
+        let open_editor_after = matches!(d.kind, AnnTool::Pin | AnnTool::Text | AnnTool::Rect);
         self.client.send(BackendCommand::CreateAnnotation {
             canvas_id: self.canvas_id.clone(),
             body,

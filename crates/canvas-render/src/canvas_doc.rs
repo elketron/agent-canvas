@@ -10,6 +10,8 @@ use canvas_core::{
 
 use crate::types::WorldBox;
 
+mod viewer;
+
 const CANVAS_CSS: &str = r"
   * { box-sizing: border-box; }
   .world {
@@ -399,6 +401,12 @@ fn edge_endpoints(a: &Node, b: &Node) -> (f64, f64, f64, f64) {
 }
 
 fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String>) {
+    let id = esc_html(&node.id);
+    if node.kind == NodeKind::Box {
+        let _ = write!(out, r#"<div class="node" data-id="{id}" style="left:{}px;top:{}px;width:{}px;height:{}px;justify-content:center;text-align:center;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px">{}</div>"#,
+            node.x,node.y,node.w,node.h,esc_html(&node.title));
+        return;
+    }
     let extra_class = if node.kind == NodeKind::Group {
         " node-group"
     } else {
@@ -411,6 +419,7 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
         NodeKind::Html => "html",
         NodeKind::Diagram => "diagram",
         NodeKind::Note => "note",
+        NodeKind::Box => "box",
         NodeKind::Card => node.group.as_deref().unwrap_or("card"),
         NodeKind::Group => "group",
         NodeKind::Ui => "lua ui",
@@ -418,7 +427,7 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
 
     let _ = write!(
         out,
-        r#"<div class="node{extra_class}" style="left:{x:.1}px;top:{y:.1}px;width:{w:.1}px;height:{h:.1}px;{border_style}"><div class="node-hdr"><span class="node-title">{title}</span><span class="node-tag">{tag}</span></div><div class="node-body">"#,
+        r#"<div class="node{extra_class}" data-id="{id}" style="left:{x:.1}px;top:{y:.1}px;width:{w:.1}px;height:{h:.1}px;{border_style}"><div class="node-hdr"><span class="node-title">{title}</span><span class="node-tag">{tag}</span></div><div class="node-body">"#,
         x = node.x,
         y = node.y,
         w = node.w.max(80.0),
@@ -448,7 +457,7 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
                 let _ = write!(out, r#"<div class="card-meta">{}</div>"#, esc_html(meta));
             }
             if !node.content.is_empty() {
-                let snippet = truncate_chars(&node.content, 300);
+                let snippet = &node.content;
                 let _ = write!(
                     out,
                     r#"<pre class="node-text" style="padding:0">{}</pre>"#,
@@ -466,8 +475,8 @@ fn render_node(out: &mut String, node: &Node, snapshots: &HashMap<String, String
                 );
             }
         }
-        NodeKind::Note => {
-            let snippet = truncate_chars(&node.content, 1200);
+        NodeKind::Box | NodeKind::Note => {
+            let snippet = &node.content;
             let _ = write!(out, r#"<pre class="node-text">{}</pre>"#, esc_html(snippet));
         }
         NodeKind::Ui => {
@@ -705,6 +714,9 @@ fn render_annotations(out: &mut String, canvas: &Canvas) {
                     r#"<div class="ann-label" style="left:{ox:.1}px;top:{oy:.1}px;color:{color};border:1px solid {color};">{}</div>"#,
                     esc_html(&ann.text)
                 );
+            }
+            AnnotationKind::Rect if !ann.text.is_empty() => {
+                let _ = write!(out, r#"<div class="ann-label" style="left:{ox}px;top:{oy}px;transform:translateY(-100%);white-space:pre;color:{color}">{}</div>"#,esc_html(&ann.text));
             }
             AnnotationKind::Rect | AnnotationKind::Arrow | AnnotationKind::Stroke => {}
         }

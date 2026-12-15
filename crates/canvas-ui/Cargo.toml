@@ -5,12 +5,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 aether-components.workspace = true
 aether-lua-ui.workspace = true
 anyhow.workspace = true
 canvas-core.workspace = true
-clap.workspace = true
 eframe = { workspace = true, features = ["links"] }
 egui.workspace = true
 futures-util.workspace = true
@@ -18,10 +20,20 @@ image.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1.54", features = ["sync"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["EventSource", "MessageEvent", "UrlSearchParams"] }
+uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 axum.workspace = true

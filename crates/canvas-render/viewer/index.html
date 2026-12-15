@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:">
+<title>Agent Canvas</title>
+<style>
+/*CANVAS_CSS*/
+body { margin:0; background:#0e0e0f; color:#dedde6; font:14px system-ui; color-scheme:dark; }
+main { position:fixed; inset:0; background-image:radial-gradient(#303038 1px, transparent 1px); touch-action:none; cursor:grab; user-select:none; overflow:hidden; }
+main:active { cursor:grabbing }
+nav, footer { position:fixed; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:6px; padding:7px; border:1px solid #34343b; background:#18181c; border-radius:12px; box-shadow:0 6px 24px #0006; max-width:96vw; overflow:auto }
+nav { top:12px }
+footer { bottom:12px }
+button, select { font:inherit; border:none; padding:7px 10px; color:inherit; background:#282830; border-radius:6px; cursor:pointer; white-space:nowrap; max-width:35vw }
+button:hover,select:hover { background:#433d68 }
+button:disabled { opacity:.4; cursor:default }
+output { min-width:56px; text-align:center }
+#caption { padding:0 8px; min-width:10em; max-width:50vw }
+img { pointer-events:none }
+.node,.uml-box { cursor:zoom-in }
+.node-body { overflow:auto }
+.node:hover,.uml-box:hover,.focus { outline:2px solid #aa9dff }
+.linked { cursor:pointer }
+.linked .node-tag::after { content:' ↗' }
+[hidden] { display:none }
+</style>
+<main><div class="world"></div></main>
+<nav>
+  <button id="back" title="Previous canvas">← Back</button>
+  <select id="scenes" aria-label="Canvas or UML view"></select>
+  <button id="minus" aria-label="Zoom out">−</button><output></output><button id="plus" aria-label="Zoom in">+</button>
+  <button id="fit" title="Fit all (F)">Fit</button>
+</nav>
+<footer hidden>
+  <select id="flows" aria-label="Walkthrough"></select>
+  <button id="prev">‹</button><span id="caption"></span><button id="next">›</button>
+</footer>
+<script>
+const scenes = SCENE_DATA;
+const $ = selector => document.querySelector(selector);
+const world = $('.world'), viewport = $('main'), chooser = $('#scenes'), flows = $('#flows');
+async function start() {
+  const bytes = Uint8Array.from(atob('WASM_BYTES'), c => c.charCodeAt(0));
+  const {instance} = await WebAssembly.instantiate(bytes);
+  const runtime = instance.exports;
+  const scene = () => scenes[runtime.scene()];
+  scenes.forEach(s => chooser.add(new Option(s.name)));
+  function paint() {
+    const x = runtime.x(), y = runtime.y(), k = runtime.scale();
+    world.style.transform = `translate(${x}px,${y}px) scale(${k})`;
+    viewport.style.backgroundPosition = `${x}px ${y}px`;
+    viewport.style.backgroundSize = `${Math.max(12,24*k)}px ${Math.max(12,24*k)}px`;
+    $('output').textContent = `${+(100*k).toFixed(1)}%`;
+  }
+  function frame(target) {
+    world.querySelector('.focus')?.classList.remove('focus');
+    target?.classList.add('focus');
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const el of target ? [target] : world.children) {
+      const {x,y,width,height} = el instanceof SVGElement ? el.getBBox() :
+        {x:el.offsetLeft,y:el.offsetTop,width:el.offsetWidth,height:el.offsetHeight};
+      if (!width && !height) continue;
+      left = Math.min(left,x); top = Math.min(top,y);
+      right = Math.max(right,x+width); bottom = Math.max(bottom,y+height);
+    }
+    if (isFinite(left)) runtime.frame(left,top,right-left,bottom-top,innerWidth,innerHeight-100);
+    else runtime.frame(0,0,innerWidth,innerHeight,innerWidth,innerHeight-100);
+    runtime.pan(0,50);
+    paint();
+  }
+  function walk(delta) {
+    const steps = scene().flows?.[flows.selectedIndex-1]?.steps || [];
+    const index = runtime.step(delta,steps.length);
+    const step = steps[index];
+    $('#prev').disabled = index === 0;
+    $('#next').disabled = index+1 >= steps.length;
+    $('#caption').textContent = step ? `${index+1}/${steps.length} · ${step.caption}` : 'Explore freely';
+    frame(step && [...world.querySelectorAll('.node')].find(el => el.dataset.id === step.nodeId));
+  }
+  function show(restore = false) {
+    const s = scene();
+    document.title = s.name;
+    chooser.selectedIndex = runtime.scene();
+    $('#back').disabled = !runtime.can_back();
+    world.innerHTML = s.html;
+    if (!world.children.length) world.textContent = 'Empty canvas';
+    for (const el of world.querySelectorAll('.node')) {
+      const target = scenes.findIndex(dest => dest.id === s.links?.[el.dataset.id]);
+      if (target >= 0) {
+        el.classList.add('linked');
+        el.dataset.scene = target;
+        el.title = `Open ${scenes[target].name}`;
+      }
+    }
+    flows.replaceChildren(new Option('Explore'));
+    for (const flow of s.flows || []) flows.add(new Option(flow.name));
+    $('footer').hidden = !s.flows?.length;
+    if (restore) paint(); else walk(0);
+  }
+  function openScene(index) { runtime.navigate(index); show(); }
+  chooser.onchange = () => openScene(chooser.selectedIndex);
+  $('#back').onclick = () => { runtime.back(); show(true); };
+  flows.onchange = () => walk(-2147483647);
+  $('#prev').onclick = () => walk(-1);
+  $('#next').onclick = () => walk(1);
+  const fit = () => { flows.selectedIndex = 0; walk(0); };
+  $('#fit').onclick = fit;
+  onresize = fit;
+  onkeydown = e => {
+    if (e.key === 'Escape' || e.key === 'f') fit();
+    if (e.target.tagName !== 'SELECT' && flows.selectedIndex > 0) {
+      if (e.key === 'ArrowRight') walk(1);
+      if (e.key === 'ArrowLeft') walk(-1);
+    }
+  };
+  function zoom(factor,x=innerWidth/2,y=innerHeight/2) { runtime.zoom(x,y,factor); paint(); }
+  $('#minus').onclick = () => zoom(1/1.25);
+  $('#plus').onclick = () => zoom(1.25);
+  viewport.addEventListener('wheel', e => {
+    const body = e.target.closest('.node-body');
+    if (body && body.scrollHeight > body.clientHeight && !e.ctrlKey) return;
+    e.preventDefault();
+    zoom(Math.exp(-e.deltaY*0.002),e.clientX,e.clientY);
+  },{passive:false});
+  let drag;
+  viewport.onpointerdown = e => {
+    if (e.button || !e.isPrimary) return;
+    viewport.setPointerCapture(e.pointerId);
+    drag = {x:e.clientX,y:e.clientY,node:e.target.closest('.node,.uml-box')};
+  };
+  viewport.onpointermove = e => {
+    if (!drag || !e.isPrimary) return;
+    const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
+    if (!drag.moved && Math.hypot(dx,dy)<4) return;
+    drag = {x:e.clientX,y:e.clientY,moved:true};
+    runtime.pan(dx,dy);
+    paint();
+  };
+  viewport.onpointerup = e => {
+    if (!e.isPrimary) return;
+    const node = drag?.node;
+    drag = null;
+    if (node?.dataset.scene !== undefined && !e.altKey) openScene(+node.dataset.scene);
+    else if (node) frame(node);
+  };
+  viewport.onpointercancel = () => { drag = null; };
+  show();
+}
+start().catch(error => { viewport.textContent = `Cannot open canvas: ${error.message}`; });
+</script>
+</html>

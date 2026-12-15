@@ -113,7 +113,7 @@ impl CanvasAppView {
                 self.camera.pan_by(scroll);
             }
         }
-        if bg_resp.dragged() && self.uml_drag.is_none() {
+        if bg_resp.dragged() && self.uml_drag.is_none() && !self.annotating {
             self.camera.pan_by(bg_resp.drag_delta());
         }
         if bg_resp.clicked() && self.uml_drag.is_none() {
@@ -132,16 +132,20 @@ impl CanvasAppView {
                 canvas_rect,
                 "Empty UML model — ask your agent to model classes, state machines, or sequences with uml_* tools.",
             );
-            return;
-        }
-
-        match self.uml_view.clone() {
-            UmlView::Classes => self.draw_uml_classes(ui, &painter, m),
-            UmlView::States { class_id } => self.draw_uml_states(ui, &painter, m, &class_id),
-            UmlView::Sequence { id } => self.draw_uml_sequence(ui, &painter, m, &id),
+        } else {
+            match self.uml_view.clone() {
+                UmlView::Classes => self.draw_uml_classes(ui, &painter, m),
+                UmlView::States { class_id } => self.draw_uml_states(ui, &painter, m, &class_id),
+                UmlView::Sequence { id } => self.draw_uml_sequence(ui, &painter, m, &id),
+            }
         }
 
         self.update_uml_drag(ui);
+        if self.annotating {
+            let overlay = ui.interact(canvas_rect, egui::Id::unique("uml_annotation"), Sense::click_and_drag());
+            self.handle_annotation_input(ui, &overlay);
+        }
+        self.render_annotations(ui, &painter, &canvas);
     }
 
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]

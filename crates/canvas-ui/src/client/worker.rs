@@ -1,18 +1,20 @@
 //! Background Tokio HTTP/WebSocket client for [`crate::CanvasAppView`].
 
 use std::fmt;
-use std::fs::{OpenOptions, create_dir_all};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs::{OpenOptions, create_dir_all}, path::{Path, PathBuf}, process::Stdio};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
 use canvas_core::{Annotation, BoardEntry, Canvas, CanvasSummary, Edge, Node};
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::process::Command;
 use tokio::sync::mpsc as tokio_mpsc;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{BackendCommand, BackendUpdate, ClientConfig, WireServerEvent, url_encode};
@@ -47,6 +49,9 @@ impl BackendClient {
         let repaint_clone = Arc::clone(&repaint_ctx);
         let server_url = config.server_url.clone();
 
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(run_worker(config, cmd_rx, upd_tx, repaint_clone));
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("canvas-ui-net".to_owned())
             .spawn(move || {
@@ -115,13 +120,13 @@ fn push_update(
 #[allow(clippy::too_many_lines)]
 async fn run_worker(
     config: ClientConfig,
-    mut cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCommand>,
+    cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCommand>,
     upd_tx: std_mpsc::Sender<BackendUpdate>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
     let http = reqwest::Client::new();
-    let ready = ensure_server(&http, &config).await;
-    if let Err(err) = ready {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(err) = ensure_server(&http, &config).await {
         push_update(
             &upd_tx,
             &repaint_ctx,
@@ -133,12 +138,25 @@ async fn run_worker(
     }
 
     // Channel from command handler -> active WS sender for ViewerFocus frames.
-    let (ws_out_tx, mut ws_out_rx) = tokio_mpsc::unbounded_channel::<String>();
+    let (ws_out_tx, ws_out_rx) = tokio_mpsc::unbounded_channel::<String>();
+    #[cfg(target_arch = "wasm32")]
+    let _events = {
+        // A closed channel selects the HTTP fallback for outgoing viewer focus.
+        drop(ws_out_rx);
+        browser_events(upd_tx.clone(), repaint_ctx.clone())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    follow_socket(config.server_url.ws_url(), ws_out_rx, upd_tx.clone(), repaint_ctx.clone());
+    run_commands(config, cmd_rx, upd_tx, repaint_ctx, http, ws_out_tx).await;
+}
 
-    // Spawn WebSocket follower loop.
-    let ws_url = config.server_url.ws_url();
-    let upd_ws = upd_tx.clone();
-    let rep_ws = Arc::clone(&repaint_ctx);
+#[cfg(not(target_arch = "wasm32"))]
+fn follow_socket(
+    ws_url: String,
+    mut ws_out_rx: tokio_mpsc::UnboundedReceiver<String>,
+    upd_ws: std_mpsc::Sender<BackendUpdate>,
+    rep_ws: Arc<Mutex<Option<egui::Context>>>,
+) {
     tokio::spawn(async move {
         loop {
             match tokio_tungstenite::connect_async(&ws_url).await {
@@ -206,6 +224,43 @@ async fn run_worker(
         }
     });
 
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_events(
+    updates: std_mpsc::Sender<BackendUpdate>,
+    ctx: Arc<Mutex<Option<egui::Context>>>,
+) -> Option<web_sys::EventSource> {
+    use wasm_bindgen::{JsCast, closure::Closure};
+    let source = web_sys::EventSource::new("/api/events").ok()?;
+    let tx = updates.clone();
+    let repaint = ctx.clone();
+    let message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |msg: web_sys::MessageEvent| {
+        if let Some(text) = msg.data().as_string()
+            && let Ok(event) = serde_json::from_str::<WireServerEvent>(&text)
+        {
+            if let WireServerEvent::Hello { boot_id } = &event {
+                push_update(&tx, &repaint, BackendUpdate::Connection { live: true, boot_id: Some(boot_id.clone()) });
+            }
+            push_update(&tx, &repaint, BackendUpdate::WsEvent(event));
+        }
+    });
+    source.set_onmessage(Some(message.into_js_value().unchecked_ref()));
+    let error = Closure::<dyn FnMut()>::new(move || {
+        push_update(&updates, &ctx, BackendUpdate::Connection { live: false, boot_id: None });
+    });
+    source.set_onerror(Some(error.into_js_value().unchecked_ref()));
+    Some(source)
+}
+
+async fn run_commands(
+    config: ClientConfig,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCommand>,
+    upd_tx: std_mpsc::Sender<BackendUpdate>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    http: reqwest::Client,
+    ws_out_tx: tokio_mpsc::UnboundedSender<String>,
+) {
     // Initial startup load.
     let init_session = config.initial_session.clone().unwrap_or_default();
     if let Some(cid) = config.initial_canvas.clone() {
@@ -241,7 +296,7 @@ async fn run_worker(
         &upd_tx,
         &repaint_ctx,
         BackendCommand::ListCanvases {
-            session: init_session,
+            session: config.browse_scope(),
         },
     )
     .await;
@@ -254,14 +309,18 @@ async fn run_worker(
         let upd_c = upd_tx.clone();
         let rep_c = Arc::clone(&repaint_ctx);
         let texture_slots = Arc::clone(&texture_slots);
-        tokio::spawn(async move {
+        let task = async move {
             let _slot = if matches!(cmd, BackendCommand::FetchTexture { .. }) {
                 texture_slots.acquire().await.ok()
             } else {
                 None
             };
             handle_command(&http_c, &url_c, &ws_c, &upd_c, &rep_c, cmd).await;
-        });
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        tokio::spawn(task);
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(task);
     }
 }
 
@@ -402,25 +461,25 @@ async fn handle_command(
                 Err(err) => push_toast(upd_tx, repaint_ctx, format!("Could not update link: {err}"), true),
             }
         }
-        BackendCommand::SaveBundle { canvas_id, dest } => {
+        BackendCommand::SaveBundle { canvas_id, dest, html } => {
             let path = "/api/bundles/save";
             match api_json::<Value>(
                 http,
                 "POST",
                 &url.http_url(path),
-                Some(json!({ "canvas": canvas_id, "path": dest })),
+                Some(json!({ "canvas": canvas_id, "file": dest, "format": if html {"html"} else {"acanvas"} })),
             )
             .await
             {
                 Ok(v) => {
-                    let saved = v.get("path").and_then(Value::as_str).unwrap_or("");
-                    push_toast(upd_tx, repaint_ctx, format!("Saved bundle to {saved}"), false);
+                    let saved = v.get("file").and_then(Value::as_str).unwrap_or("");
+                    push_toast(upd_tx, repaint_ctx, format!("Saved canvas to {saved}"), false);
                 }
-                Err(err) => push_toast(upd_tx, repaint_ctx, format!("Bundle export failed: {err}"), true),
+                Err(err) => push_toast(upd_tx, repaint_ctx, format!("Canvas export failed: {err}"), true),
             }
         }
         BackendCommand::LoadBundle { path, session } => {
-            let mut body = json!({ "path": path });
+            let mut body = json!({ "file": path });
             if !session.is_empty() {
                 body["session"] = json!(session);
             }
@@ -678,16 +737,17 @@ async fn handle_command(
             }
             .await;
             let (image, hash) = if let Ok((bytes, hash)) = png_bytes {
-                let image = tokio::task::spawn_blocking(move || {
+                let decode = move || {
                     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
                         .ok()?
                         .into_rgba8();
                     let size = [image.width() as usize, image.height() as usize];
                     Some(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
-                })
-                .await
-                .ok()
-                .flatten();
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let image = tokio::task::spawn_blocking(decode).await.ok().flatten();
+                #[cfg(target_arch = "wasm32")]
+                let image = decode();
                 (image, hash)
             } else {
                 (None, None)
@@ -771,7 +831,7 @@ async fn api_json<T: DeserializeOwned>(
         None => req,
     };
     let resp = req
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(if full_url.ends_with("/bundles/save") { 300 } else { 15 }))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -787,6 +847,7 @@ async fn api_json<T: DeserializeOwned>(
     serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn ensure_server(http: &reqwest::Client, config: &ClientConfig) -> Result<(), String> {
     if is_up(http, &config.server_url).await {
         return Ok(());
@@ -840,6 +901,7 @@ async fn ensure_server(http: &reqwest::Client, config: &ClientConfig) -> Result<
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn is_up(http: &reqwest::Client, server_url: &ServerUrl) -> bool {
     http.get(server_url.http_url("/api/canvases"))
         .timeout(Duration::from_millis(800))
@@ -848,6 +910,7 @@ async fn is_up(http: &reqwest::Client, server_url: &ServerUrl) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn find_server_binary() -> PathBuf {
     if let Ok(explicit) = std::env::var("CANVAS_SERVER_BIN")
         && !explicit.trim().is_empty()

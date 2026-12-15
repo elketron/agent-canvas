@@ -128,6 +128,7 @@ pub fn version_entry(idx: usize, v: &Version) -> VersionEntry {
 pub struct AnnotModal {
     pub id: String,
     pub is_text_label: bool,
+    pub is_rect: bool,
     pub where_label: String,
     pub text: String,
     pub original_text: String,
@@ -175,5 +176,6 @@ pub struct CodeModal {
 #[derive(Debug, Clone)]
 pub struct BundlePathModal {
     pub is_export: bool,
+    pub html: bool,
     pub path: String,
 }

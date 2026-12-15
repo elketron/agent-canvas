@@ -200,10 +200,32 @@ pub fn build_router(state: CanvasAppState) -> Router {
         .route("/edges/{id}", delete(routes::edges::delete::endpoint))
         .fallback(api_not_found);
 
-    Router::new()
-        .route("/", get(root_status))
-        .nest("/api", api)
-        .with_state(state)
+    let router = Router::new().nest("/api", api).with_state(state);
+    let web = std::env::var_os("CANVAS_WEB_DIR").map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().map(|exe| exe.with_file_name("web")));
+    if let Some(dir) = web.filter(|dir| dir.join("index.html").is_file()) {
+        browser_routes(router, &dir)
+    } else {
+        router.route("/", get(root_status))
+    }
+}
+
+// Only serve the packaged frontend, never the working directory or canvas files.
+fn browser_routes(mut router: Router, dir: &std::path::Path) -> Router {
+    use axum::http::{StatusCode, header};
+    for (route, name, mime) in [
+        ("/", "index.html", "text/html; charset=utf-8"),
+        ("/canvas_ui.js", "canvas_ui.js", "text/javascript"),
+        ("/wasi.js", "wasi.js", "text/javascript"),
+        ("/canvas_ui_bg.wasm", "canvas_ui_bg.wasm", "application/wasm"),
+    ] {
+        let path = dir.join(name);
+        router = router.route(route, get(move || async move {
+            let bytes = tokio::fs::read(path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+            Ok::<_, StatusCode>(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], bytes))
+        }));
+    }
+    router
 }
 
 #[cfg(test)]
