@@ -23,7 +23,7 @@ By default `canvas-server` listens on `127.0.0.1` only — it is a local tool, n
 
 ## Linux downloads
 
-Open **Actions → Build Agent Canvas**, select a successful run, and download one of its two artifacts. Unzip the download, then extract the `.tar.gz` on Linux to preserve executable permissions.
+Download the desktop or WASM (WSL) `.tar.gz` from [GitHub Releases](https://github.com/elketron/agent-canvas/releases) and extract it on Linux to preserve executable permissions. For development builds, open **Actions → Build Agent Canvas**, select a successful run, and unzip the artifact first.
 
 | Linux x86-64 artifact | Start from the extracted directory |
 |---|---|
@@ -31,6 +31,10 @@ Open **Actions → Build Agent Canvas**, select a successful run, and download o
 | `agent-canvas-desktop-linux-x86_64` | Run `./canvas-ui` on a Linux desktop. It starts the server automatically. |
 
 Both include `canvas-mcp` and `canvas-demo`. Keep `offline/` next to the desktop server for interactive HTML exports. The WSL package serves the full editor, including Lua UI mode, from the same origin as the API. Data and import/export paths are on the server; for example, `/mnt/c/Users/yourname/Downloads/example.html` saves to Windows from WSL. Install Chrome or Chromium **on the server** for HTML/Mermaid snapshots and screenshots.
+
+### Publishing a release
+
+Push a version tag such as `v0.1.0` to trigger **Release Agent Canvas**. It uses the same `AETHER_DEPLOY_KEY` secret as CI, runs the build and smoke tests, then publishes both archives and `SHA256SUMS` with generated release notes.
 
 ## Build & Run
 
